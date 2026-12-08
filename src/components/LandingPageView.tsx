@@ -4,8 +4,10 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Moon,
   Play,
   Sparkles,
+  Sun,
   X,
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
@@ -14,17 +16,52 @@ import { getLanguageMeta, LANGUAGES } from '../lib/languages';
 import type { SupportedLanguage, UserProfile } from '../types';
 
 interface LandingPageViewProps {
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
   onAuthenticated: (token: string, user: UserProfile, preferredLanguage?: SupportedLanguage) => void;
   notify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 type AuthMode = 'login' | 'register' | 'forgot';
 
-const HERO_SUBTITLE = 'AI-Powered Code Mentor & Evaluator';
+const SIMPLE_STEPS = [
+  {
+    number: '01',
+    title: 'Pick a language',
+    description: 'Choose Python, C, C++, Java, or JavaScript and open a clean coding workspace.',
+  },
+  {
+    number: '02',
+    title: 'Write or generate code',
+    description: 'Type your own program or describe what you want in simple words to get starter code.',
+  },
+  {
+    number: '03',
+    title: 'Run and fix mistakes',
+    description: 'Click Run to test your code live, see clear error hints, and read step-by-step explanations.',
+  },
+  {
+    number: '04',
+    title: 'Practice 5 levels',
+    description: 'Build your skills across 25 coding programs and 5 quizzes from beginner to interview level.',
+  },
+];
 
-export function LandingPageView({ onAuthenticated, notify }: LandingPageViewProps) {
+const SAMPLE_OUTPUT: Record<SupportedLanguage, string> = {
+  python: 'Hello, World!',
+  c: 'Hello, World!',
+  cpp: 'Hello, World!',
+  java: 'Hello, World!',
+  javascript: 'Hello, World!',
+};
+
+export function LandingPageView({
+  theme,
+  onToggleTheme,
+  onAuthenticated,
+  notify,
+}: LandingPageViewProps) {
   const [selectedLang, setSelectedLang] = useState<SupportedLanguage>('python');
-  const [typedLength, setTypedLength] = useState(0);
 
   // Auth modal state
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -42,15 +79,6 @@ export function LandingPageView({ onAuthenticated, notify }: LandingPageViewProp
   const [loading, setLoading] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState('');
-
-  // Typewriter reveal for the hero subtitle
-  useEffect(() => {
-    if (typedLength >= HERO_SUBTITLE.length) return;
-    const timer = setTimeout(() => {
-      setTypedLength((n) => n + 1);
-    }, 36);
-    return () => clearTimeout(timer);
-  }, [typedLength]);
 
   // Escape key closes modal
   useEffect(() => {
@@ -119,121 +147,131 @@ export function LandingPageView({ onAuthenticated, notify }: LandingPageViewProp
   };
 
   const langMeta = getLanguageMeta(selectedLang);
+  const fileName = selectedLang === 'java' ? 'Main.java' : `main.${langMeta.extension}`;
 
   return (
-    <div className="min-h-screen bg-[#04060B] text-white">
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#060912] text-slate-900 dark:text-slate-100 transition-colors duration-200">
       {/* Main blurred content wrapper when modal is open */}
-      <div className={`transition-all duration-200 ${authModalOpen ? 'blur-sm scale-[0.995] pointer-events-none select-none' : ''}`}>
-        {/* Full-Viewport Cosmic Hero */}
-        <section className="relative min-h-screen w-full overflow-hidden bg-[#04060B] text-white flex flex-col">
-          {/* Cosmic Black Hole Code Vortex Background Asset */}
-          <div className="absolute inset-0 pointer-events-none overflow-hidden" aria-hidden="true">
-            <img
-              src="./assets/aistudio/image_dc421e6e.png"
-              alt=""
-              referrerPolicy="no-referrer"
-              className="absolute right-[-10%] top-[-14%] w-[115%] sm:w-[95%] lg:w-[74%] h-[130%] object-cover object-center opacity-90 select-none"
-              style={{ transform: 'rotate(-74deg) scale(1.18)' }}
-            />
-            {/* Measured multi-stop scrim guaranteeing crisp 4.5:1+ legibility on the left */}
-            <div className="absolute inset-0 bg-gradient-to-r from-[#04060B] via-[#04060B]/88 via-45% to-[#04060B]/20" />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#04060B] via-transparent to-[#04060B]/60" />
-            {/* Subtle warm event-horizon ambient bloom */}
-            <div
-              className="absolute -left-24 top-1/3 w-[440px] h-[440px] rounded-full opacity-20 blur-3xl"
-              style={{ background: 'radial-gradient(circle, rgba(249,115,22,0.45) 0%, rgba(99,102,241,0.18) 55%, transparent 75%)' }}
-            />
-          </div>
+      <div
+        className={`flex-1 flex flex-col transition-all duration-200 ${
+          authModalOpen ? 'blur-sm scale-[0.995] pointer-events-none select-none' : ''
+        }`}
+      >
+        {/* Clean Single-Row Top Bar */}
+        <header className="sticky top-0 z-20 w-full bg-[#F8FAFC]/90 dark:bg-[#060912]/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80">
+          <div className="max-w-6xl mx-auto px-6 sm:px-8 h-16 flex items-center justify-between gap-8">
+            <a
+              href="#top"
+              className="flex items-center gap-2.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-lg"
+            >
+              <span className="w-8 h-8 rounded-xl bg-blue-600 dark:bg-blue-500 flex items-center justify-center text-white">
+                <Code2 className="w-4 h-4" />
+              </span>
+              <span className="font-display font-bold text-lg tracking-tight text-slate-950 dark:text-white">
+                Codeloop
+              </span>
+            </a>
 
-          {/* Minimal Top Navigation Bar */}
-          <header className="relative z-10 w-full">
-            <div className="max-w-7xl mx-auto px-6 sm:px-8 h-20 flex items-center justify-between gap-8">
+            <nav className="hidden sm:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
               <a
-                href="#top"
-                className="flex items-center gap-3 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-lg"
+                href="#steps"
+                className="hover:text-slate-950 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
               >
-                <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-indigo-950/50">
-                  <Code2 className="w-5 h-5" />
-                </span>
-                <span className="font-display font-bold text-xl tracking-tight text-white">
-                  Codeloop
-                </span>
+                How it works
               </a>
+              <button
+                type="button"
+                onClick={() => openModal('register')}
+                className="hover:text-slate-950 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                Create Account
+              </button>
+            </nav>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1322] hover:border-blue-500 dark:hover:border-blue-400 flex items-center justify-center transition-colors shrink-0"
+              >
+                {theme === 'dark' ? (
+                  <Sun className="w-4 h-4 text-amber-400" />
+                ) : (
+                  <Moon className="w-4 h-4 text-slate-700" />
+                )}
+              </button>
 
               <button
                 type="button"
                 onClick={() => openModal('login')}
-                className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-white/10 hover:bg-white/18 border border-white/15 backdrop-blur-md transition-colors whitespace-nowrap shrink-0"
+                className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400 dark:text-slate-950 transition-colors whitespace-nowrap shrink-0"
               >
                 Sign In
               </button>
             </div>
-          </header>
+          </div>
+        </header>
 
-          {/* Hero Core Content */}
-          <div id="top" className="relative z-10 flex-1 flex items-center">
-            <div className="max-w-7xl mx-auto w-full px-6 sm:px-8 py-12 lg:py-16">
-              <div className="max-w-2xl space-y-7">
-                {/* Iconic <CODELOOP> Display Headline */}
-                <div className="space-y-4">
-                  <h1
-                    className="font-mono font-bold tracking-wider text-4xl sm:text-6xl lg:text-[4.25rem] leading-[1.06] text-[#FFD7B5] select-none"
-                    style={{ textShadow: '0 0 38px rgba(251, 146, 60, 0.38)' }}
-                  >
-                    &lt;CODELOOP&gt;
+        {/* Hero Section */}
+        <section id="top" className="relative overflow-hidden">
+          <div className="max-w-6xl mx-auto px-6 sm:px-8 py-14 sm:py-20 lg:py-24">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
+              {/* Left Column: Clear Value Proposition + Language Switcher + CTA */}
+              <div className="lg:col-span-7 flex flex-col justify-center space-y-6">
+                <div className="space-y-3.5">
+                  <p className="text-xs font-semibold text-blue-600 dark:text-blue-400">
+                    Code Mentor &amp; Online Compiler
+                  </p>
+                  <h1 className="font-display font-extrabold tracking-tight text-slate-950 dark:text-white text-4xl sm:text-5xl leading-[1.08] max-w-xl">
+                    Write, run, and learn code in one simple place.
                   </h1>
-
-                  <p className="font-mono text-lg sm:text-2xl text-amber-400/95 tracking-tight min-h-[2rem]">
-                    {HERO_SUBTITLE.slice(0, typedLength)}
-                    <span className="inline-block w-[2px] h-[1.15em] align-[-0.18em] ml-1 bg-amber-400 animate-pulse" />
-                  </p>
-                </div>
-
-                {/* Concise Tagline */}
-                <div className="space-y-2.5 max-w-xl">
-                  <p className="text-base sm:text-lg text-slate-200/90 leading-relaxed">
-                    The power to change the world is hidden in the code. Symbols add up to programs, and programs add up to innovations.
-                  </p>
-                  <p className="font-display text-base sm:text-lg font-bold text-white tracking-tight">
-                    Your code is your loop.
+                  <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
+                    Test real programs, understand every line in plain English, fix errors faster, and practice across 5 skill levels.
                   </p>
                 </div>
 
                 {/* Interactive Language Selector */}
-                <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                  {LANGUAGES.map((lang) => {
-                    const active = selectedLang === lang.id;
-                    return (
-                      <button
-                        key={lang.id}
-                        type="button"
-                        onClick={() => setSelectedLang(lang.id)}
-                        className={`px-4 py-1.5 rounded-full text-xs font-mono font-medium border transition-all duration-150 whitespace-nowrap shrink-0 ${
-                          active
-                            ? 'border-amber-400 bg-amber-500/20 text-amber-200 shadow-[0_0_20px_rgba(249,115,22,0.25)]'
-                            : 'border-amber-500/35 bg-black/40 text-amber-100/80 hover:border-amber-400/80 hover:text-white'
-                        }`}
-                      >
-                        {lang.id === 'python'
-                          ? 'Python'
-                          : lang.id === 'c'
-                            ? 'C'
-                            : lang.id === 'cpp'
-                              ? 'C++'
-                              : lang.id === 'java'
-                                ? 'Java'
-                                : 'JavaScript'}
-                      </button>
-                    );
-                  })}
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Choose your starting language
+                  </p>
+                  <div className="inline-flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-200/70 dark:bg-[#0D1322] border border-slate-200 dark:border-slate-800">
+                    {LANGUAGES.map((lang) => {
+                      const active = selectedLang === lang.id;
+                      return (
+                        <button
+                          key={lang.id}
+                          type="button"
+                          onClick={() => setSelectedLang(lang.id)}
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                            active
+                              ? 'bg-white dark:bg-blue-500 text-slate-950 dark:text-slate-950 shadow-xs'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                          }`}
+                        >
+                          {lang.id === 'python'
+                            ? 'Python'
+                            : lang.id === 'c'
+                              ? 'C'
+                              : lang.id === 'cpp'
+                                ? 'C++'
+                                : lang.id === 'java'
+                                  ? 'Java'
+                                  : 'JavaScript'}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {/* Primary CTA + Demo */}
-                <div className="flex flex-wrap items-center gap-4 pt-3">
+                <div className="flex flex-wrap items-center gap-3 pt-1">
                   <button
                     type="button"
                     onClick={() => openModal('login')}
-                    className="inline-flex items-center gap-2.5 px-7 py-3.5 rounded-full bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-slate-950 font-display font-bold text-sm sm:text-base shadow-[0_8px_32px_rgba(249,115,22,0.38)] hover:shadow-[0_10px_38px_rgba(249,115,22,0.52)] transition-all duration-150 whitespace-nowrap"
+                    className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400 text-white dark:text-slate-950 font-display font-bold text-sm transition-colors whitespace-nowrap"
                   >
                     <span>Start Coding</span>
                     <ArrowRight className="w-4 h-4" />
@@ -243,30 +281,130 @@ export function LandingPageView({ onAuthenticated, notify }: LandingPageViewProp
                     type="button"
                     onClick={handleDemoLaunch}
                     disabled={demoLoading}
-                    className="inline-flex items-center gap-2 px-5 py-3.5 rounded-full border border-white/20 bg-white/5 hover:bg-white/12 text-white text-sm font-medium backdrop-blur-md transition-colors whitespace-nowrap disabled:opacity-60"
+                    className="inline-flex items-center gap-2 px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1322] hover:border-blue-500 dark:hover:border-blue-400 text-slate-800 dark:text-slate-100 text-sm font-semibold transition-colors whitespace-nowrap disabled:opacity-60"
                   >
                     {demoLoading ? (
-                      <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
+                      <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400" />
                     ) : (
-                      <Play className="w-3.5 h-3.5 text-amber-300" />
+                      <Play className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                     )}
                     Try Demo
                   </button>
                 </div>
               </div>
+
+              {/* Right Column: Live Dual-Theme Code Preview Card */}
+              <div className="lg:col-span-5 flex flex-col">
+                <div className="flex-1 flex flex-col rounded-2xl overflow-hidden bg-white dark:bg-[#0C111E] border border-slate-200 dark:border-slate-800 shadow-sm dark:shadow-none">
+                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#101729] flex items-center justify-between text-xs">
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {fileName}
+                    </span>
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {langMeta.label}
+                    </span>
+                  </div>
+
+                  <div className="p-5 flex-1 flex items-center overflow-x-auto">
+                    <pre className="font-mono text-xs sm:text-[13px] leading-relaxed text-slate-800 dark:text-slate-100">
+                      <code>{langMeta.starterCode.trim()}</code>
+                    </pre>
+                  </div>
+
+                  <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#090D18] flex items-center justify-between gap-4">
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        Output
+                      </p>
+                      <p className="font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                        {SAMPLE_OUTPUT[selectedLang]}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDemoLaunch}
+                      disabled={demoLoading}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-950 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      Run in Workspace
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </section>
+
+        {/* Simple Steps Section */}
+        <section
+          id="steps"
+          className="border-t border-slate-200/80 dark:border-slate-800/80 py-14 sm:py-16"
+        >
+          <div className="max-w-6xl mx-auto px-6 sm:px-8 space-y-8">
+            <div className="space-y-1.5 max-w-xl">
+              <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
+                How it works
+              </h2>
+              <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400">
+                Four simple steps to start coding and improving right away.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+              {SIMPLE_STEPS.map((step) => (
+                <div
+                  key={step.number}
+                  className="rounded-2xl p-6 bg-white dark:bg-[#0C111E] border border-slate-200 dark:border-slate-800 space-y-3"
+                >
+                  <p className="font-mono tabular-nums text-xs font-semibold text-blue-600 dark:text-blue-400">
+                    Step {step.number}
+                  </p>
+                  <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                    {step.title}
+                  </h3>
+                  <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {step.description}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* Minimal Footer */}
+        <footer className="mt-auto border-t border-slate-200/80 dark:border-slate-800/80 py-6">
+          <div className="max-w-6xl mx-auto px-6 sm:px-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+            <span className="font-display font-semibold text-slate-800 dark:text-slate-200">
+              Codeloop
+            </span>
+            <div className="flex items-center gap-5">
+              <button
+                type="button"
+                onClick={() => openModal('login')}
+                className="hover:text-slate-950 dark:hover:text-white transition-colors"
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => openModal('register')}
+                className="hover:text-slate-950 dark:hover:text-white transition-colors"
+              >
+                Create Account
+              </button>
+            </div>
+          </div>
+        </footer>
       </div>
 
-      {/* BLURRED-BACKDROP AUTH MODAL (matching image_bcf24872.png format) */}
+      {/* Auth Modal (Light + Dark themed) */}
       {authModalOpen && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="codeloop-auth-title"
           onClick={() => setAuthModalOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-md"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/55 backdrop-blur-md"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -274,7 +412,7 @@ export function LandingPageView({ onAuthenticated, notify }: LandingPageViewProp
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <span className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center text-white">
+                <span className="w-8 h-8 rounded-lg bg-blue-600 dark:bg-blue-500 flex items-center justify-center text-white">
                   <Code2 className="w-4 h-4" />
                 </span>
                 <span id="codeloop-auth-title" className="font-display font-bold text-lg text-slate-900 dark:text-white">
@@ -467,7 +605,7 @@ export function LandingPageView({ onAuthenticated, notify }: LandingPageViewProp
                 disabled={demoLoading}
                 className="w-full inline-flex items-center justify-center gap-2 py-2 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#080D1A] hover:bg-slate-100 dark:hover:bg-[#131C31] text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors disabled:opacity-60"
               >
-                {demoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-amber-500" />}
+                {demoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-blue-500" />}
                 Continue in Demo Mode ({langMeta.label})
               </button>
               <button

@@ -15,6 +15,8 @@ import {
   optimizeCodeWithAi,
 } from './server/ai.ts';
 import {
+  enforceDemoQuota,
+  getDemoQuotaStatus,
   handleAdminClaim,
   handleAdminStatus,
   handleAdminUnlock,
@@ -27,6 +29,7 @@ import {
   handleRegister,
   handleResetPassword,
   handleUpdateProfile,
+  incrementDemoUsage,
   requireAdminAccess,
   requireAuth,
   type AuthenticatedRequest,
@@ -299,6 +302,21 @@ async function startServer() {
   app.post('/api/programs', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.user!.id;
+      const demoStatus = getDemoQuotaStatus(userId);
+      if (demoStatus.isDemo) {
+        const existingCount = (
+          db.prepare('SELECT COUNT(*) as c FROM programs WHERE user_id = ?').get(userId) as { c: number }
+        ).c;
+        if (existingCount >= demoStatus.limit || demoStatus.exceeded) {
+          res.status(403).json({
+            code: 'DEMO_LIMIT_REACHED',
+            demoRunsUsed: Math.max(demoStatus.used, existingCount),
+            demoLimit: demoStatus.limit,
+            error: `Demo mode is limited to ${demoStatus.limit} codes. Please sign up for a free account to save and run more code.`,
+          });
+          return;
+        }
+      }
       const title = typeof req.body?.title === 'string' && req.body.title.trim()
         ? req.body.title.trim().slice(0, 120)
         : 'Untitled Program';
@@ -478,10 +496,18 @@ async function startServer() {
         return;
       }
 
+      if (!compileOnly && !enforceDemoQuota(req.user!.id, res)) {
+        return;
+      }
+
       const result = await executeCode({ language, code, stdin, compileOnly });
 
+      let demoRunsUsed: number | undefined;
       // Record execution metrics for dashboard analytics
       if (result.stage !== 'unavailable' && result.stage !== 'mismatch') {
+        if (!compileOnly) {
+          demoRunsUsed = incrementDemoUsage(req.user!.id);
+        }
         const errorCount = result.success
           ? 0
           : Math.max(1, result.diagnostics.filter((d) => d.severity === 'error').length);
@@ -505,7 +531,7 @@ async function startServer() {
         }
       }
 
-      res.json(result);
+      res.json(demoRunsUsed !== undefined ? { ...result, demoRunsUsed } : result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Execution error.' });
     }
@@ -526,7 +552,12 @@ async function startServer() {
         return;
       }
 
+      if (!enforceDemoQuota(req.user!.id, res)) {
+        return;
+      }
+
       const suite = await runTestSuite(language, code, testCases);
+      const demoRunsUsed = incrementDemoUsage(req.user!.id);
       const passedCount = suite.results.filter((r) => r.passed).length;
       const failedCount = suite.results.length - passedCount;
 
@@ -541,7 +572,7 @@ async function startServer() {
         suite.results.reduce((acc, r) => acc + r.executionTimeMs, 0)
       );
 
-      res.json({ ...suite, passedCount, failedCount });
+      res.json({ ...suite, passedCount, failedCount, demoRunsUsed });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to execute test cases.' });
     }
@@ -561,8 +592,13 @@ async function startServer() {
         return;
       }
 
+      if (!enforceDemoQuota(req.user!.id, res)) {
+        return;
+      }
+
       const data = await generateCodeWithAi({ prompt, language, difficulty });
-      res.json(data);
+      const demoRunsUsed = incrementDemoUsage(req.user!.id);
+      res.json({ ...data, demoRunsUsed });
     } catch (err) {
       const e = formatAiError(err);
       res.status(e.status).json({ error: e.message });
@@ -845,7 +881,12 @@ async function startServer() {
         return;
       }
 
+      if (!enforceDemoQuota(userId, res)) {
+        return;
+      }
+
       const suite = await runTestSuite(language, code, challenge.testCases);
+      const demoRunsUsed = incrementDemoUsage(userId);
       const passedCount = suite.results.filter((r) => r.passed).length;
       const allPassed = suite.compiled && passedCount === challenge.testCases.length;
 
@@ -877,6 +918,7 @@ async function startServer() {
         passedCount,
         totalCount: challenge.testCases.length,
         allPassed,
+        demoRunsUsed,
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to evaluate submission.' });

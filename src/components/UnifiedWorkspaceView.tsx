@@ -1,6 +1,7 @@
 import Editor, { type OnMount } from '@monaco-editor/react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   BookOpen,
   Bot,
@@ -8,6 +9,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Copy,
   Download,
@@ -24,6 +27,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -64,8 +68,9 @@ interface UnifiedWorkspaceViewProps {
   notify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-type RightTab = 'output' | 'debug' | 'ai';
+type RightTab = 'output' | 'debug' | 'ai' | 'chat';
 type AiSubTab = 'explain' | 'evaluate' | 'tests' | 'optimize' | 'complexity' | 'generate' | 'chat';
+type PanelMode = 'editor-full' | 'split' | 'right-full';
 
 const AI_MODES: { id: AiSubTab; label: string; icon: typeof Sparkles }[] = [
   { id: 'explain', label: 'Explain', icon: BookOpen },
@@ -76,6 +81,24 @@ const AI_MODES: { id: AiSubTab; label: string; icon: typeof Sparkles }[] = [
   { id: 'generate', label: 'Generate', icon: Sparkles },
   { id: 'chat', label: 'Chat', icon: Bot },
 ];
+
+function codeExpectsStdin(language: SupportedLanguage, code: string): boolean {
+  if (!code.trim()) return false;
+  switch (language) {
+    case 'python':
+      return /\binput\s*\(|sys\.stdin/.test(code);
+    case 'c':
+      return /\b(scanf|fscanf|fgets|gets|getchar|getline)\s*\(/.test(code);
+    case 'cpp':
+      return /\bcin\s*>>|\bgetline\s*\(|\bscanf\s*\(/.test(code);
+    case 'java':
+      return /\bScanner\s*\(|\bBufferedReader\b|System\.in/.test(code);
+    case 'javascript':
+      return /readFileSync\s*\(\s*0|process\.stdin|readline/.test(code);
+    default:
+      return false;
+  }
+}
 
 export function UnifiedWorkspaceView({
   tabs,
@@ -94,10 +117,16 @@ export function UnifiedWorkspaceView({
     () => detectLanguageMismatch(activeTab.language, activeTab.code),
     [activeTab.language, activeTab.code]
   );
+  const expectsInput = useMemo(
+    () => codeExpectsStdin(activeTab.language, activeTab.code),
+    [activeTab.language, activeTab.code]
+  );
 
   const [rightTab, setRightTab] = useState<RightTab>('output');
   const [aiTab, setAiTab] = useState<AiSubTab>('explain');
+  const [panelMode, setPanelMode] = useState<PanelMode>('split');
   const [showStdin, setShowStdin] = useState(false);
+  const outputStdinRef = useRef<HTMLTextAreaElement>(null);
 
   // Run / Compile / Save state
   const [running, setRunning] = useState(false);
@@ -153,7 +182,7 @@ export function UnifiedWorkspaceView({
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (rightTab === 'ai' && aiTab === 'chat' && !chatLoaded) {
+    if ((rightTab === 'chat' || (rightTab === 'ai' && aiTab === 'chat')) && !chatLoaded) {
       api
         .getChatHistory()
         .then((res) => {
@@ -163,6 +192,23 @@ export function UnifiedWorkspaceView({
         .catch(() => {});
     }
   }, [rightTab, aiTab, chatLoaded]);
+
+  const handleOpenRightTab = (next: RightTab) => {
+    setRightTab(next);
+    if (next === 'chat') {
+      setPanelMode('right-full');
+    } else if (panelMode === 'editor-full') {
+      setPanelMode('split');
+    }
+  };
+
+  const handleStepLeft = () => {
+    setPanelMode((m) => (m === 'right-full' ? 'split' : 'editor-full'));
+  };
+
+  const handleStepRight = () => {
+    setPanelMode((m) => (m === 'editor-full' ? 'split' : 'right-full'));
+  };
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -216,6 +262,9 @@ export function UnifiedWorkspaceView({
     }
     const targetLang = overrideLanguage ?? activeTab.language;
     setRightTab('output');
+    if (panelMode === 'editor-full') {
+      setPanelMode('split');
+    }
     if (compileOnly) setCompiling(true);
     else setRunning(true);
 
@@ -235,7 +284,15 @@ export function UnifiedWorkspaceView({
       } else if (res.success) {
         notify('success', compileOnly ? 'Compilation succeeded.' : `Executed in ${res.executionTimeMs}ms.`);
       } else {
-        notify('error', res.timedOut ? 'Execution timed out.' : 'Compilation or runtime error detected.');
+        const needsInput =
+          !activeTab.stdin.trim() &&
+          (codeExpectsStdin(targetLang, activeTab.code) || /EOFError|NoSuchElementException/i.test(res.stderr));
+        if (needsInput) {
+          notify('info', 'Your program needs input. Enter values in the Output Input box and click Run.');
+          setTimeout(() => outputStdinRef.current?.focus(), 60);
+        } else {
+          notify('error', res.timedOut ? 'Execution timed out.' : 'Compilation or runtime error detected.');
+        }
       }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Execution failed.');
@@ -480,8 +537,16 @@ export function UnifiedWorkspaceView({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:h-[calc(100vh-5.75rem)] min-h-[620px]">
-      {/* LEFT PANE: CLEAN CODE EDITOR (matching image_483a9565 & image_419338af) */}
-      <section className="lg:col-span-6 flex flex-col rounded-2xl overflow-hidden bg-white dark:bg-[#08090C] border border-blue-200/90 dark:border-zinc-800 shadow-[0_2px_14px_rgba(37,99,235,0.06)] dark:shadow-none min-h-[540px]">
+      {/* LEFT PANE: CLEAN CODE EDITOR (kept mounted via CSS hidden when full-screen right pane is active) */}
+      <section
+        className={`${
+          panelMode === 'right-full'
+            ? 'hidden'
+            : panelMode === 'editor-full'
+              ? 'lg:col-span-12'
+              : 'lg:col-span-6'
+        } flex flex-col rounded-2xl overflow-hidden bg-white dark:bg-[#08090C] border border-blue-200/90 dark:border-zinc-800 shadow-[0_2px_14px_rgba(37,99,235,0.06)] dark:shadow-none min-h-[540px]`}
+      >
         {/* Editor Header Row */}
         <div className="px-4 py-3 border-b border-slate-200/80 dark:border-zinc-800/90 flex flex-wrap items-center justify-between gap-2.5 bg-white dark:bg-[#0D0E12]">
           <div className="flex items-center gap-2.5">
@@ -553,6 +618,17 @@ export function UnifiedWorkspaceView({
               {running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
               Run
             </button>
+            {panelMode === 'editor-full' && (
+              <button
+                type="button"
+                onClick={handleStepRight}
+                title="Show Output / Chat panel"
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap"
+              >
+                <span>Panels</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -679,16 +755,36 @@ export function UnifiedWorkspaceView({
         </div>
       </section>
 
-      {/* RIGHT PANE: OUTPUT / DEBUG / AI (matching image_483a9565 & image_419338af) */}
-      <section className="lg:col-span-6 flex flex-col rounded-2xl overflow-hidden bg-white dark:bg-[#08090C] border border-slate-200/90 dark:border-zinc-800 shadow-[0_2px_14px_rgba(15,23,42,0.04)] dark:shadow-none min-h-[540px]">
-        {/* Clean 3-Tab Header: Output | Debug | AI */}
-        <div className="px-4 py-3 border-b border-slate-200/80 dark:border-zinc-800/90 bg-white dark:bg-[#0D0E12] flex items-center justify-between gap-3">
+      {/* RIGHT PANE: OUTPUT / DEBUG / AI / FULL-SCREEN CHAT */}
+      <section
+        className={`${
+          panelMode === 'editor-full'
+            ? 'hidden'
+            : panelMode === 'right-full'
+              ? 'lg:col-span-12'
+              : 'lg:col-span-6'
+        } flex flex-col rounded-2xl overflow-hidden bg-white dark:bg-[#08090C] border border-slate-200/90 dark:border-zinc-800 shadow-[0_2px_14px_rgba(15,23,42,0.04)] dark:shadow-none min-h-[540px]`}
+      >
+        {/* Clean 4-Tab Header: Output | Debug | AI | Chat + Directional Arrows */}
+        <div className="px-4 py-3 border-b border-slate-200/80 dark:border-zinc-800/90 bg-white dark:bg-[#0D0E12] flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-1.5">
+            {panelMode === 'right-full' && (
+              <button
+                type="button"
+                onClick={handleStepLeft}
+                title="Back to Split View with Code Editor"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-[#14161D] text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:border-blue-500 dark:hover:border-blue-400 transition-colors whitespace-nowrap mr-1"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Code</span>
+              </button>
+            )}
             {(
               [
                 { id: 'output', label: 'Output' },
                 { id: 'debug', label: 'Debug' },
                 { id: 'ai', label: 'AI' },
+                { id: 'chat', label: 'Chat' },
               ] as const
             ).map((t) => {
               const active = rightTab === t.id;
@@ -696,8 +792,8 @@ export function UnifiedWorkspaceView({
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => setRightTab(t.id)}
-                  className={`px-4 py-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
+                  onClick={() => handleOpenRightTab(t.id)}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-blue-600 text-white dark:bg-zinc-200 dark:text-zinc-950 shadow-sm'
                       : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-zinc-800/70'
@@ -709,16 +805,41 @@ export function UnifiedWorkspaceView({
             })}
           </div>
 
-          {rightTab === 'output' && execResult && (
-            <button
-              type="button"
-              onClick={() => setExecResult(null)}
-              className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-colors"
-            >
-              <Eraser className="w-3.5 h-3.5" />
-              Clear
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {rightTab === 'output' && execResult && (
+              <button
+                type="button"
+                onClick={() => setExecResult(null)}
+                className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-colors mr-1"
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                Clear
+              </button>
+            )}
+
+            {/* Directional Left / Right Panel Arrows */}
+            <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-[#14161D] p-0.5">
+              <button
+                type="button"
+                onClick={handleStepLeft}
+                aria-label="Move view back toward Code Editor"
+                title={panelMode === 'right-full' ? 'Back to Split View' : 'Expand Code Editor'}
+                className="p-1.5 rounded-lg text-slate-600 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-800 hover:text-blue-600 dark:hover:text-white transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleStepRight}
+                disabled={panelMode === 'right-full'}
+                aria-label="Move view forward to Full Screen"
+                title={panelMode === 'right-full' ? 'Already Full Screen' : 'Expand Panel Full Screen'}
+                className="p-1.5 rounded-lg text-slate-600 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-800 hover:text-blue-600 dark:hover:text-white transition-colors disabled:opacity-35"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* TAB 1: OUTPUT */}
@@ -821,6 +942,67 @@ export function UnifiedWorkspaceView({
                   )}
                 </>
               )}
+            </div>
+
+            {/* Always-Visible Program Input (stdin) Console inside Output Pane */}
+            <div
+              className={`border-t p-3.5 space-y-2 transition-colors ${
+                expectsInput && !activeTab.stdin.trim()
+                  ? 'border-amber-300 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/25'
+                  : 'border-slate-200/80 dark:border-zinc-800/90 bg-slate-50/80 dark:bg-[#0D0E12]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="output-stdin-input"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-zinc-200"
+                >
+                  <Terminal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  Program Input (stdin)
+                  {expectsInput && !activeTab.stdin.trim() && (
+                    <span className="font-normal text-amber-700 dark:text-amber-300">
+                      · Your code asks for input — enter values below
+                    </span>
+                  )}
+                </label>
+
+                <div className="flex items-center gap-2">
+                  {activeTab.stdin && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateTab(activeTab.id, { stdin: '' })}
+                      className="text-[11px] text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleRun(false)}
+                    disabled={running || compiling}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-60"
+                  >
+                    {running ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3 fill-current" />}
+                    Run with Input
+                  </button>
+                </div>
+              </div>
+
+              <textarea
+                id="output-stdin-input"
+                ref={outputStdinRef}
+                rows={2}
+                value={activeTab.stdin}
+                onChange={(e) => onUpdateTab(activeTab.id, { stdin: e.target.value })}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleRun(false);
+                  }
+                }}
+                placeholder="Type input values for input() / scanf() / cin / Scanner here (one per line), then press Run with Input or Ctrl+Enter..."
+                className="w-full p-2.5 rounded-xl bg-white dark:bg-[#08090C] border border-slate-200 dark:border-zinc-800 font-mono text-xs text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
+              />
             </div>
           </div>
         )}
@@ -952,7 +1134,13 @@ export function UnifiedWorkspaceView({
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() => setAiTab(m.id)}
+                    onClick={() => {
+                      if (m.id === 'chat') {
+                        handleOpenRightTab('chat');
+                      } else {
+                        setAiTab(m.id);
+                      }
+                    }}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-white dark:bg-zinc-800 text-blue-600 dark:text-white border border-slate-200 dark:border-zinc-700 font-semibold'
@@ -1477,6 +1665,126 @@ export function UnifiedWorkspaceView({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {/* TAB 4: FULL-SCREEN AI MENTOR CHAT */}
+        {rightTab === 'chat' && (
+          <div className="flex-1 flex flex-col overflow-hidden">
+            <div className="px-5 py-3 border-b border-slate-100 dark:border-zinc-900 bg-slate-50/70 dark:bg-[#0B0C10] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-zinc-300">
+                <Bot className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span className="font-semibold text-slate-900 dark:text-white">AI Mentor Chat</span>
+                <span className="text-slate-400">·</span>
+                <span>Ask questions about your {langMeta.label} code or DSA</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {chatMessages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await api.clearChatHistory();
+                        setChatMessages([]);
+                        notify('info', 'Chat history cleared.');
+                      } catch (err) {
+                        notify('error', err instanceof Error ? err.message : 'Unable to clear chat.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPanelMode((m) => (m === 'right-full' ? 'split' : 'right-full'))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#14161D] text-xs font-medium text-slate-700 dark:text-zinc-200 hover:border-blue-500 transition-colors whitespace-nowrap"
+                >
+                  {panelMode === 'right-full' ? (
+                    <>
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      Split with Editor
+                    </>
+                  ) : (
+                    <>
+                      Expand Full
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 p-5 overflow-y-auto">
+              <div className="max-w-4xl mx-auto space-y-3">
+                {chatMessages.length === 0 ? (
+                  <div className="py-16 text-center space-y-2">
+                    <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
+                      Ask anything about your code, errors, or algorithms.
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-zinc-400">
+                      Use the arrow buttons in the top-right to move back to Split View or forward to Full Screen anytime.
+                    </p>
+                  </div>
+                ) : (
+                  chatMessages.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`p-3.5 rounded-xl text-xs ${
+                        m.role === 'user'
+                          ? 'bg-blue-600 text-white ml-12'
+                          : 'bg-slate-50 dark:bg-[#111319] border border-slate-200 dark:border-zinc-800 mr-6'
+                      }`}
+                    >
+                      {m.role === 'user' ? (
+                        <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
+                      ) : (
+                        <MarkdownView
+                          content={m.content}
+                          onOpenCode={(code, lang) => {
+                            onUpdateTab(activeTab.id, { code, language: lang, dirty: true });
+                            setPanelMode('split');
+                            notify('info', 'Inserted code snippet into editor.');
+                          }}
+                        />
+                      )}
+                    </div>
+                  ))
+                )}
+                {chatSending && (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Thinking...
+                  </div>
+                )}
+                <div ref={chatEndRef} />
+              </div>
+            </div>
+
+            <form
+              onSubmit={handleSendChat}
+              className="p-4 border-t border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-[#0D0E12]"
+            >
+              <div className="max-w-4xl mx-auto flex items-center gap-2">
+                <input
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Ask AI Mentor about your code, input/output, or DSA..."
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#14161D] border border-slate-200 dark:border-zinc-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <button
+                  type="submit"
+                  disabled={chatSending || !chatInput.trim()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white dark:bg-zinc-100 dark:text-zinc-950 text-xs font-semibold disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Send
+                </button>
+              </div>
+            </form>
           </div>
         )}
       </section>

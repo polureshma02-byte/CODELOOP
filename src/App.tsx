@@ -10,14 +10,14 @@ import { CodeOptimizerView } from './components/CodeOptimizerView';
 import { ComplexityAnalyzerView } from './components/ComplexityAnalyzerView';
 import { DashboardView } from './components/DashboardView';
 import { DatabaseLoginsView } from './components/DatabaseLoginsView';
-import { FloatingThemeToggle } from './components/FloatingThemeToggle';
+import { DemoLimitModal } from './components/DemoLimitModal';
 import { LandingPageView } from './components/LandingPageView';
 import { PracticeView } from './components/PracticeView';
 import { SettingsView } from './components/SettingsView';
 import { TestGeneratorView } from './components/TestGeneratorView';
 import { ToastContainer, type ToastItem } from './components/Toast';
 import { UnifiedWorkspaceView } from './components/UnifiedWorkspaceView';
-import { api, setAuthToken } from './lib/api';
+import { api, setAuthToken, setDemoQuotaListeners } from './lib/api';
 import { getLanguageMeta } from './lib/languages';
 import type { EditorTab, NavSection, ProgramRecord, SupportedLanguage, UserProfile } from './types';
 
@@ -56,6 +56,8 @@ export default function App() {
   const [section, setSection] = useState<NavSection>('studio');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [demoModalOpen, setDemoModalOpen] = useState(false);
+  const [demoModalReason, setDemoModalReason] = useState<string | undefined>(undefined);
 
   const [tabs, setTabs] = useState<EditorTab[]>(() => [makeInitialTab('python')]);
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0].id);
@@ -83,6 +85,19 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  useEffect(() => {
+    setDemoQuotaListeners({
+      onUsageUpdated: (used) => {
+        setUser((prev) => (prev && prev.isDemo ? { ...prev, demoRunsUsed: used } : prev));
+      },
+      onLimitReached: (msg) => {
+        setDemoModalReason(msg);
+        setDemoModalOpen(true);
+      },
+    });
+    return () => setDemoQuotaListeners({});
+  }, []);
+
   const handleAuthenticated = (
     token: string,
     loggedInUser: UserProfile,
@@ -104,7 +119,19 @@ export default function App() {
     notify('info', 'Signed out of Codeloop.');
   };
 
+  const handleUpgradedFromDemo = (token: string, upgradedUser: UserProfile) => {
+    setAuthToken(token);
+    setUser(upgradedUser);
+    setDemoModalOpen(false);
+    setDemoModalReason(undefined);
+  };
+
   const handleAddTab = () => {
+    if (user?.isDemo && (tabs.length >= 2 || (user.demoRunsUsed ?? 0) >= (user.demoLimit ?? 2))) {
+      setDemoModalReason('Demo mode is limited to 2 codes. Please sign up for a free account to open more code tabs.');
+      setDemoModalOpen(true);
+      return;
+    }
     const lang = user?.defaultLanguage || 'python';
     const meta = getLanguageMeta(lang);
     const newTab: EditorTab = {
@@ -199,8 +226,12 @@ export default function App() {
     return (
       <>
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
-        <LandingPageView onAuthenticated={handleAuthenticated} notify={notify} />
-        <FloatingThemeToggle theme={theme} onToggle={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))} />
+        <LandingPageView
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onAuthenticated={handleAuthenticated}
+          notify={notify}
+        />
       </>
     );
   }
@@ -210,6 +241,13 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-[#F3F7FD] dark:bg-[#050608] text-slate-900 dark:text-zinc-100">
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      <DemoLimitModal
+        open={demoModalOpen}
+        reason={demoModalReason}
+        onClose={() => setDemoModalOpen(false)}
+        onUpgraded={handleUpgradedFromDemo}
+        notify={notify}
+      />
 
       {/* CLEAN TOP BAR (matching image_483a9565 & image_419338af) */}
       <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 bg-white/95 dark:bg-[#090A0D]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-4">
@@ -249,11 +287,24 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Right: Greeting · Practice · Sign out · Theme Toggle */}
+        {/* Right: Greeting / Demo Counter · Practice · Sign out · Theme Toggle */}
         <div className="flex items-center gap-2.5 shrink-0">
-          <span className="hidden xl:inline text-xs text-slate-500 dark:text-zinc-400 whitespace-nowrap mr-1">
-            Hi, {displayName}
-          </span>
+          {user.isDemo ? (
+            <button
+              type="button"
+              onClick={() => {
+                setDemoModalReason('Sign up for a free account to unlock unlimited code runs, saved history, and full practice tracking.');
+                setDemoModalOpen(true);
+              }}
+              className="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:underline whitespace-nowrap mr-1 tabular-nums"
+            >
+              Demo: {Math.max(0, (user.demoLimit ?? 2) - (user.demoRunsUsed ?? 0))}/{user.demoLimit ?? 2} codes left · Sign up
+            </button>
+          ) : (
+            <span className="hidden xl:inline text-xs text-slate-500 dark:text-zinc-400 whitespace-nowrap mr-1">
+              Hi, {displayName}
+            </span>
+          )}
 
           <button
             type="button"

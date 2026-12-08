@@ -2,7 +2,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
-import { db, mapUserRow, recordLoginEvent, seedStarterWorkspaceForUser, type DbUserRow } from './db.ts';
+import { db, DEMO_CODE_LIMIT, mapUserRow, recordLoginEvent, type DbUserRow } from './db.ts';
 
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 const JWT_EXPIRES_IN = '7d';
@@ -133,6 +133,49 @@ export async function handleLogin(req: Request, res: Response): Promise<void> {
   }
 }
 
+export function getDemoQuotaStatus(userId: number): {
+  isDemo: boolean;
+  used: number;
+  limit: number;
+  exceeded: boolean;
+} {
+  const row = db
+    .prepare('SELECT email, is_demo, demo_runs_used FROM users WHERE id = ?')
+    .get(userId) as { email: string; is_demo?: number; demo_runs_used?: number } | undefined;
+  if (!row) {
+    return { isDemo: false, used: 0, limit: DEMO_CODE_LIMIT, exceeded: false };
+  }
+  const isDemo = Boolean(row.is_demo) || row.email.endsWith('@codeloop.student');
+  const used = Number(row.demo_runs_used ?? 0);
+  return {
+    isDemo,
+    used,
+    limit: DEMO_CODE_LIMIT,
+    exceeded: isDemo && used >= DEMO_CODE_LIMIT,
+  };
+}
+
+export function enforceDemoQuota(userId: number, res: Response): boolean {
+  const status = getDemoQuotaStatus(userId);
+  if (status.exceeded) {
+    res.status(403).json({
+      code: 'DEMO_LIMIT_REACHED',
+      demoRunsUsed: status.used,
+      demoLimit: status.limit,
+      error: `Demo mode is limited to ${status.limit} codes. Please sign up for a free account to continue coding.`,
+    });
+    return false;
+  }
+  return true;
+}
+
+export function incrementDemoUsage(userId: number): number {
+  const status = getDemoQuotaStatus(userId);
+  if (!status.isDemo) return 0;
+  db.prepare('UPDATE users SET demo_runs_used = COALESCE(demo_runs_used, 0) + 1 WHERE id = ?').run(userId);
+  return status.used + 1;
+}
+
 export async function handleCreateDemoSession(req: Request, res: Response): Promise<void> {
   try {
     const suffix = crypto.randomBytes(3).toString('hex');
@@ -141,16 +184,15 @@ export async function handleCreateDemoSession(req: Request, res: Response): Prom
     const passwordHash = await bcrypt.hash(randomPass, 10);
 
     const result = db
-      .prepare('INSERT INTO users (name, email, password_hash, bio, is_demo) VALUES (?, ?, ?, ?, 1)')
+      .prepare('INSERT INTO users (name, email, password_hash, bio, is_demo, demo_runs_used) VALUES (?, ?, ?, ?, 1, 0)')
       .run(
-        'Aarav Sharma (Demo)',
+        'Guest (Demo)',
         email,
         passwordHash,
-        'B.Tech CSE (AI & ML) student practicing algorithms, C/C++, and Python.'
+        'Exploring CodeLoop in Demo Mode (up to 2 codes).'
       );
 
     const userId = Number(result.lastInsertRowid);
-    seedStarterWorkspaceForUser(userId);
     recordLoginEvent({
       userId,
       eventType: 'demo',

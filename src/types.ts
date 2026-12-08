@@ -66,6 +66,9 @@ export interface UserProfile {
   wordWrap: boolean;
   minimap: boolean;
   createdAt: string;
+  isDemo?: boolean;
+  demoRunsUsed?: number;
+  demoLimit?: number;
 }
 
 export interface CompilerDiagnostic {

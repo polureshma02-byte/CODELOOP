@@ -126,6 +126,9 @@ if (!userColumns.has('login_count')) {
 if (!userColumns.has('is_demo')) {
   db.exec('ALTER TABLE users ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0');
 }
+if (!userColumns.has('demo_runs_used')) {
+  db.exec('ALTER TABLE users ADD COLUMN demo_runs_used INTEGER NOT NULL DEFAULT 0');
+}
 
 export function recordLoginEvent(params: {
   userId: number;
@@ -165,9 +168,13 @@ export interface DbUserRow {
   last_login_at?: string | null;
   login_count?: number;
   is_demo?: number;
+  demo_runs_used?: number;
 }
 
+export const DEMO_CODE_LIMIT = 2;
+
 export function mapUserRow(row: DbUserRow) {
+  const isDemo = Boolean(row.is_demo) || row.email.endsWith('@codeloop.student');
   return {
     id: row.id,
     name: row.name,
@@ -179,6 +186,9 @@ export function mapUserRow(row: DbUserRow) {
     wordWrap: Boolean(row.word_wrap),
     minimap: Boolean(row.minimap),
     createdAt: row.created_at,
+    isDemo,
+    demoRunsUsed: isDemo ? Number(row.demo_runs_used ?? 0) : 0,
+    demoLimit: DEMO_CODE_LIMIT,
   };
 }
 

@@ -95,7 +95,60 @@ db.exec(`
     UNIQUE(user_id, item_type, item_id),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS login_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    ip_address TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
+
+// Safe idempotent column migrations for existing databases
+const userColumns = new Set(
+  (db.prepare('PRAGMA table_info(users)').all() as { name: string }[]).map((c) => c.name)
+);
+if (!userColumns.has('last_login_at')) {
+  db.exec('ALTER TABLE users ADD COLUMN last_login_at TEXT');
+}
+if (!userColumns.has('login_count')) {
+  db.exec('ALTER TABLE users ADD COLUMN login_count INTEGER NOT NULL DEFAULT 1');
+}
+if (!userColumns.has('is_demo')) {
+  db.exec('ALTER TABLE users ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0');
+}
+
+export function recordLoginEvent(params: {
+  userId: number;
+  eventType: 'register' | 'login' | 'demo';
+  ipAddress: string;
+  userAgent: string;
+}): void {
+  const safeIp = params.ipAddress.slice(0, 64);
+  const safeUa = params.userAgent.slice(0, 240);
+  db.prepare(
+    `INSERT INTO login_events (user_id, event_type, ip_address, user_agent) VALUES (?, ?, ?, ?)`
+  ).run(params.userId, params.eventType, safeIp, safeUa);
+
+  if (params.eventType === 'login') {
+    db.prepare(
+      `UPDATE users SET last_login_at = datetime('now'), login_count = COALESCE(login_count, 0) + 1 WHERE id = ?`
+    ).run(params.userId);
+  } else {
+    db.prepare(
+      `UPDATE users SET last_login_at = datetime('now'), login_count = COALESCE(login_count, 1) WHERE id = ?`
+    ).run(params.userId);
+  }
+}
 
 export interface DbUserRow {
   id: number;
@@ -109,6 +162,9 @@ export interface DbUserRow {
   word_wrap: number;
   minimap: number;
   created_at: string;
+  last_login_at?: string | null;
+  login_count?: number;
+  is_demo?: number;
 }
 
 export function mapUserRow(row: DbUserRow) {

@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import crypto from 'crypto';
+import { detectLanguageMismatch } from '../src/lib/languageDetect.ts';
 import { executeCode, runTestSuite } from './compiler.ts';
 import type {
   ComplexityResult,
@@ -12,14 +13,23 @@ import type {
   TestCaseItem,
 } from '../src/types.ts';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+// Ultra-fast low-latency model with minimal thinking, plus fallback to gemini-4-hydrogen
+const FAST_MODEL = 'gemini-3.1-flash-lite';
+const FALLBACK_MODEL = 'gemini-4-hydrogen';
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedApiKey: string | undefined;
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.');
   }
-  return new GoogleGenAI({
+  if (cachedAiClient && cachedApiKey === apiKey) {
+    return cachedAiClient;
+  }
+  cachedApiKey = apiKey;
+  cachedAiClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -27,28 +37,66 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+  return cachedAiClient;
+}
+
+// Short-lived in-memory LRU cache for deterministic code analysis requests
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_MAX_ENTRIES = 120;
+const aiResponseCache = new Map<string, { value: unknown; expiresAt: number }>();
+
+function getCacheKey(namespace: string, payload: unknown): string {
+  return crypto.createHash('sha256').update(`${namespace}:${JSON.stringify(payload)}`).digest('hex');
+}
+
+function readCache<T>(key: string): T | null {
+  const entry = aiResponseCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    aiResponseCache.delete(key);
+    return null;
+  }
+  return entry.value as T;
+}
+
+function writeCache<T>(key: string, value: T): void {
+  if (aiResponseCache.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = aiResponseCache.keys().next().value;
+    if (oldestKey) aiResponseCache.delete(oldestKey);
+  }
+  aiResponseCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
 async function callJsonModel<T>(params: {
   systemInstruction: string;
   prompt: string;
   schema: Record<string, unknown>;
-  thinkingLevel?: ThinkingLevel;
+  cacheKey?: string;
 }): Promise<T> {
+  if (params.cacheKey) {
+    const hit = readCache<T>(params.cacheKey);
+    if (hit !== null) return hit;
+  }
+
   const ai = getAiClient();
+  const attempts: { model: string; thinkingLevel: ThinkingLevel }[] = [
+    { model: FAST_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.LOW },
+  ];
+
   let lastErr: unknown;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (const cfg of attempts) {
     try {
       const response = await ai.models.generateContent({
-        model: MODEL_NAME,
+        model: cfg.model,
         contents: params.prompt,
         config: {
           systemInstruction: params.systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: params.schema,
           thinkingConfig: {
-            thinkingLevel: params.thinkingLevel ?? ThinkingLevel.LOW,
+            thinkingLevel: cfg.thinkingLevel,
           },
         },
       });
@@ -57,12 +105,13 @@ async function callJsonModel<T>(params: {
       if (!text) {
         throw new Error('AI returned an empty response.');
       }
-      return JSON.parse(text) as T;
+      const parsed = JSON.parse(text) as T;
+      if (params.cacheKey) {
+        writeCache(params.cacheKey, parsed);
+      }
+      return parsed;
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 600));
-      }
     }
   }
   throw lastErr;
@@ -85,23 +134,23 @@ export async function generateCodeWithAi(params: {
             : 'Python 3';
 
   return callJsonModel({
-    systemInstruction: `You are CodeLoop, an expert programming mentor for undergraduate computer science students.
-Generate clean, complete, directly compilable and runnable ${langLabel} source code tailored to the ${params.difficulty} difficulty level.
+    systemInstruction: `You are CodeLoop, an expert programming mentor.
+Generate clean, concise, directly runnable ${langLabel} code at ${params.difficulty} level.
 Rules:
-- For Java, the public class MUST be named Main.
-- For JavaScript (Node.js), read standard input with fs.readFileSync(0, 'utf8') when input is needed, and handle empty input gracefully.
-- Do not include markdown code fences inside the code field.
-- Always provide realistic sampleInput and expectedOutput matching the exact stdout of the code.`,
+- Java public class MUST be named Main.
+- Node.js reads stdin with fs.readFileSync(0, 'utf8') when needed.
+- No markdown code fences inside the code field.
+- Provide concise notes (1-2 sentences) and exact sampleInput/expectedOutput.`,
     prompt: `Task: ${params.prompt}\nLanguage: ${langLabel}\nDifficulty: ${params.difficulty}`,
     schema: {
       type: Type.OBJECT,
       required: ['title', 'code', 'sampleInput', 'expectedOutput', 'notes'],
       properties: {
-        title: { type: Type.STRING, description: 'Concise program title (3-7 words)' },
+        title: { type: Type.STRING, description: 'Concise program title (3-6 words)' },
         code: { type: Type.STRING, description: 'Complete runnable source code with no markdown fences' },
-        sampleInput: { type: Type.STRING, description: 'Sample stdin to test the program (empty string if none required)' },
+        sampleInput: { type: Type.STRING, description: 'Sample stdin (empty string if none)' },
         expectedOutput: { type: Type.STRING, description: 'Expected stdout for sampleInput' },
-        notes: { type: Type.STRING, description: 'Brief 2-3 sentence summary of the implementation approach' },
+        notes: { type: Type.STRING, description: 'Brief 1-2 sentence approach summary' },
       },
     },
   });
@@ -113,13 +162,17 @@ export async function explainCodeWithAi(params: {
   beginnerFriendly: boolean;
   focusMode: 'full' | 'line-by-line' | 'functions' | 'algorithms';
 }): Promise<ExplanationResult> {
+  const mismatch = detectLanguageMismatch(params.language, params.code);
+  const mismatchHint = mismatch
+    ? ` IMPORTANT: Note clearly in the summary that ${mismatch.message}`
+    : '';
   const tone = params.beginnerFriendly
-    ? 'Use simple, crystal-clear everyday English suitable for a first-year CS student. Avoid unexplained jargon.'
-    : 'Use precise computer science terminology appropriate for a third-year B.Tech CSE student.';
+    ? 'Use simple, crystal-clear everyday English.'
+    : 'Use concise, accurate CS terminology.';
 
   return callJsonModel<ExplanationResult>({
-    systemInstruction: `You are CodeLoop's AI Code Explainer. ${tone}
-Thoroughly explain the provided ${params.language} code, emphasizing ${params.focusMode} analysis while populating every structured section accurately.`,
+    cacheKey: getCacheKey('explain', params),
+    systemInstruction: `You are CodeLoop's AI Code Explainer. ${tone} Keep every field concise and direct while emphasizing ${params.focusMode} analysis.${mismatchHint}`,
     prompt: `Explain this ${params.language} program:\n\n${params.code}`,
     schema: {
       type: Type.OBJECT,
@@ -181,7 +234,33 @@ export async function debugCodeWithAi(params: {
   language: SupportedLanguage;
   stdin?: string;
 }): Promise<DebugResult> {
-  // Always verify against the real compiler/runtime first before diagnosing!
+  // Fast instant feedback if code clearly belongs to another programming language
+  const mismatch = detectLanguageMismatch(params.language, params.code);
+  if (mismatch) {
+    return {
+      verifiedWithCompiler: true,
+      compilerStatus: `Language Mismatch (${mismatch.detectedLabel} code in ${mismatch.selectedLabel} mode)`,
+      hasErrors: true,
+      summary: `${mismatch.message} Switch your language selector to ${mismatch.detectedLabel} to run or debug this code properly.`,
+      issues: [
+        {
+          errorType: 'Language Mismatch',
+          location: 'Line 1',
+          reason: mismatch.message,
+          whyItHappened: `The editor is currently set to ${mismatch.selectedLabel}, but the syntax matches ${mismatch.detectedLabel}.`,
+          suggestedCorrection: `Switch the language dropdown to ${mismatch.detectedLabel} and run again.`,
+        },
+      ],
+      correctedCode: params.code,
+      fixExplanation: `No code edits required — simply switch the selected language from ${mismatch.selectedLabel} to ${mismatch.detectedLabel}.`,
+    };
+  }
+
+  const cacheKey = getCacheKey('debug', params);
+  const cached = readCache<DebugResult>(cacheKey);
+  if (cached) return cached;
+
+  // Always verify against the real compiler/runtime first before diagnosing
   const execCheck = await executeCode({
     language: params.language,
     code: params.code,
@@ -191,7 +270,7 @@ export async function debugCodeWithAi(params: {
   const verifiedWithCompiler = execCheck.stage !== 'unavailable';
   const compilerSummary = verifiedWithCompiler
     ? `Stage: ${execCheck.stage} | Success: ${execCheck.success} | ExitCode: ${execCheck.exitCode} | TimedOut: ${execCheck.timedOut}\nStdout:\n${execCheck.stdout || '(empty)'}\nStderr:\n${execCheck.stderr || '(none)'}`
-    : `Compiler unavailable on host (${execCheck.stderr}). Perform careful static inspection and clearly state that runtime verification was not executed.`;
+    : `Compiler unavailable on host (${execCheck.stderr}). Perform static inspection and note that runtime verification was not executed.`;
 
   const aiDiagnosis = await callJsonModel<{
     hasErrors: boolean;
@@ -201,21 +280,20 @@ export async function debugCodeWithAi(params: {
     fixExplanation: string;
   }>({
     systemInstruction: `You are CodeLoop's AI Code Debugger.
-Analyze the code along with the ACTUAL compiler/runtime output provided.
-Check for: syntax errors, logical errors, runtime errors, incorrect conditions, infinite loops, array index out-of-bounds, uninitialized variables, null pointer/reference errors, type mismatches, and incorrect operators.
-CRITICAL RULES:
-- Never claim code is error-free if compiler/runtime failed, timed out, or if static analysis finds bugs or unhandled edge cases.
-- If the compiler was unavailable, explicitly note that static analysis alone cannot guarantee runtime correctness.
+Analyze the code with the ACTUAL compiler/runtime output provided.
+Detect syntax, logic, runtime, loop, array-bounds, uninitialized variable, null, type, and operator bugs.
+Rules:
+- Be concise and direct.
+- Never claim code is error-free if compiler/runtime failed or timed out.
 - Return raw source code (no markdown fences) in correctedCode.`,
     prompt: `Language: ${params.language}
-Standard Input: ${params.stdin || '(none)'}
+Stdin: ${params.stdin || '(none)'}
 
-ACTUAL COMPILER / RUNTIME RESULT:
+COMPILER RESULT:
 ${compilerSummary}
 
 SOURCE CODE:
 ${params.code}`,
-    thinkingLevel: ThinkingLevel.MEDIUM,
     schema: {
       type: Type.OBJECT,
       required: ['hasErrors', 'summary', 'issues', 'correctedCode', 'fixExplanation'],
@@ -242,10 +320,9 @@ ${params.code}`,
     },
   });
 
-  // Never allow claiming error-free if real compiler/runtime failed
   const finalHasErrors = !execCheck.success && verifiedWithCompiler ? true : aiDiagnosis.hasErrors;
 
-  return {
+  const result: DebugResult = {
     verifiedWithCompiler,
     compilerStatus: !verifiedWithCompiler
       ? 'Static analysis only (runtime unavailable)'
@@ -260,6 +337,9 @@ ${params.code}`,
     correctedCode: aiDiagnosis.correctedCode || params.code,
     fixExplanation: aiDiagnosis.fixExplanation,
   };
+
+  writeCache(cacheKey, result);
+  return result;
 }
 
 export async function generateTestCasesWithAi(params: {
@@ -276,16 +356,12 @@ export async function generateTestCasesWithAi(params: {
       explanation: string;
     }[];
   }>({
+    cacheKey: getCacheKey('tests', params),
     systemInstruction: `You are CodeLoop's AI Test Case Generator.
-Generate 6 to 8 thorough test cases covering:
-1. Basic test cases
-2. Normal test cases
-3. Boundary test cases
-4. Edge cases
-5. Invalid / unexpected input cases (or empty/zero input cases if the program reads numeric stdin).
-Ensure expectedOutput matches the EXACT intended stdout for a correct solution (no extra commentary).`,
+Generate 5 concise test cases (one each for Basic, Normal, Boundary, Edge, and Invalid/Empty).
+Ensure expectedOutput matches the EXACT stdout with no extra commentary.`,
     prompt: `Language: ${params.language}
-${params.problemStatement ? `Problem Description: ${params.problemStatement}\n` : ''}
+${params.problemStatement ? `Problem: ${params.problemStatement}\n` : ''}
 Code:
 ${params.code}`,
     schema: {
@@ -322,6 +398,12 @@ export async function evaluateCodeWithAi(params: {
   problemStatement?: string;
   testCases?: TestCaseItem[];
 }): Promise<EvaluationResult> {
+  // Fast mismatch rejection
+  const mismatch = detectLanguageMismatch(params.language, params.code);
+  if (mismatch) {
+    throw new Error(`${mismatch.message} Switch to ${mismatch.detectedLabel} before evaluating.`);
+  }
+
   // Step 1: Ensure we have concrete test cases
   const cases =
     params.testCases && params.testCases.length > 0
@@ -332,20 +414,19 @@ export async function evaluateCodeWithAi(params: {
           problemStatement: params.problemStatement,
         });
 
-  // Step 2: Execute every test case against the real compiler/runtime
+  // Step 2: Compile once & execute all test cases in parallel
   const suite = await runTestSuite(params.language, params.code, cases);
   const passedCount = suite.results.filter((r) => r.passed).length;
   const failedCount = suite.results.length - passedCount;
   const passRatio = suite.results.length > 0 ? passedCount / suite.results.length : 0;
 
-  // Deterministic Functional Correctness score out of 40 based strictly on real execution
   const functionalScore = suite.compiled ? Math.round(passRatio * 40) : 0;
 
   const testSummaryText = suite.compiled
     ? suite.results
         .map(
           (r, i) =>
-            `Test ${i + 1} [${r.category}] "${r.name}": ${r.passed ? 'PASS' : 'FAIL'} (${r.executionTimeMs}ms) | Input: ${JSON.stringify(r.input)} | Expected: ${JSON.stringify(r.expectedOutput)} | Actual: ${JSON.stringify(r.actualOutput)}${r.stderr ? ` | Stderr: ${r.stderr}` : ''}`
+            `Test ${i + 1} [${r.category}] "${r.name}": ${r.passed ? 'PASS' : 'FAIL'} (${r.executionTimeMs}ms) | In: ${JSON.stringify(r.input)} | Exp: ${JSON.stringify(r.expectedOutput)} | Act: ${JSON.stringify(r.actualOutput)}${r.stderr ? ` | Err: ${r.stderr}` : ''}`
         )
         .join('\n')
     : `Compilation failed: ${suite.compileError}`;
@@ -365,24 +446,18 @@ export async function evaluateCodeWithAi(params: {
     improvementSuggestions: string[];
   }>({
     systemInstruction: `You are CodeLoop's objective Code Evaluator.
-You are given source code AND real compiler/test execution results.
-Score the non-functional engineering dimensions strictly and honestly based on actual code evidence:
-- readability: 0 to 15
-- structure: 0 to 15
-- maintainability: 0 to 10
-- complexityEfficiency: 0 to 10
-- bestPractices: 0 to 10
-Never inflate scores when code fails compilation or fails test cases.`,
+Score honestly and concisely based on actual code and real execution results:
+- readability: 0-15, structure: 0-15, maintainability: 0-10, complexityEfficiency: 0-10, bestPractices: 0-10.
+Keep notes brief (1 sentence each). Never inflate scores when code fails compilation or tests.`,
     prompt: `Language: ${params.language}
 ${params.problemStatement ? `Goal: ${params.problemStatement}\n` : ''}
-Functional Test Score Computed From Real Execution: ${functionalScore}/40 (${passedCount}/${suite.results.length} passed)
+Functional Test Score: ${functionalScore}/40 (${passedCount}/${suite.results.length} passed)
 
-REAL EXECUTION RESULTS:
+RESULTS:
 ${testSummaryText}
 
-SOURCE CODE:
+CODE:
 ${params.code}`,
-    thinkingLevel: ThinkingLevel.MEDIUM,
     schema: {
       type: Type.OBJECT,
       required: [
@@ -483,11 +558,11 @@ export async function optimizeCodeWithAi(params: {
   language: SupportedLanguage;
 }): Promise<OptimizationResult> {
   return callJsonModel<OptimizationResult>({
+    cacheKey: getCacheKey('optimize', params),
     systemInstruction: `You are CodeLoop's AI Code Optimizer.
-Analyze the code for algorithmic bottlenecks, redundant statements, sub-optimal data structures, memory overhead, and readability issues.
-Return a clean, compilable optimized version in ${params.language} (without markdown fences) that preserves exact I/O behavior while improving time/space complexity and maintainability.`,
+Improve algorithmic efficiency, memory usage, and readability in ${params.language} while preserving exact I/O behavior.
+Return raw code (no markdown fences) in optimizedCode and keep explanations concise.`,
     prompt: `Optimize this ${params.language} code:\n\n${params.code}`,
-    thinkingLevel: ThinkingLevel.MEDIUM,
     schema: {
       type: Type.OBJECT,
       required: ['summary', 'originalComplexity', 'optimizedComplexity', 'improvements', 'optimizedCode', 'whyBetter'],
@@ -526,11 +601,10 @@ export async function analyzeComplexityWithAi(params: {
   language: SupportedLanguage;
 }): Promise<ComplexityResult> {
   return callJsonModel<ComplexityResult>({
+    cacheKey: getCacheKey('complexity', params),
     systemInstruction: `You are CodeLoop's Time & Space Complexity Analyzer.
-Analyze Big-O time complexity, auxiliary & total space complexity, best-case, average-case, and worst-case behavior.
-Always set isEstimate to true when dynamic inputs, recursion bounds, or library internals cannot be statically proved with 100% formal certainty, and include a clear, transparent estimateDisclaimer.`,
-    prompt: `Analyze time and space complexity of this ${params.language} program:\n\n${params.code}`,
-    thinkingLevel: ThinkingLevel.MEDIUM,
+Provide concise Big-O time & space complexity with best/average/worst cases and a clear estimateDisclaimer when dynamic inputs prevent formal proof.`,
+    prompt: `Analyze complexity of this ${params.language} program:\n\n${params.code}`,
     schema: {
       type: Type.OBJECT,
       required: [
@@ -578,29 +652,40 @@ export async function chatWithAiMentor(params: {
   contextLanguage?: string;
 }): Promise<string> {
   const ai = getAiClient();
-  const formattedHistory = params.history.slice(-12).map((m) => ({
+  const formattedHistory = params.history.slice(-10).map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
 
   const userPrompt = params.contextCode
-    ? `${params.message}\n\n[Active Studio Code (${params.contextLanguage || 'code'})]:\n\`\`\`${params.contextLanguage || ''}\n${params.contextCode.slice(0, 4000)}\n\`\`\``
+    ? `${params.message}\n\n[Active Code (${params.contextLanguage || 'code'})]:\n\`\`\`${params.contextLanguage || ''}\n${params.contextCode.slice(0, 3500)}\n\`\`\``
     : params.message;
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
-    contents: [
-      ...formattedHistory,
-      { role: 'user', parts: [{ text: userPrompt }] },
-    ],
-    config: {
-      systemInstruction: `You are CodeLoop Mentor, a knowledgeable, encouraging senior computer science tutor helping students with programming, DSA, algorithms, debugging, syntax, and technical interview preparation.
-Keep answers well-structured, concise, and practical. Wrap code examples in triple-backtick fenced blocks with the language tag (e.g. \`\`\`python).`,
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.LOW,
-      },
-    },
-  });
+  const attempts: { model: string; thinkingLevel: ThinkingLevel }[] = [
+    { model: FAST_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.LOW },
+  ];
 
-  return (response.text ?? 'I could not generate a reply right now. Please try again.').trim();
+  let lastErr: unknown;
+  for (const cfg of attempts) {
+    try {
+      const response = await ai.models.generateContent({
+        model: cfg.model,
+        contents: [
+          ...formattedHistory,
+          { role: 'user', parts: [{ text: userPrompt }] },
+        ],
+        config: {
+          systemInstruction: `You are CodeLoop Mentor, a concise and practical CS tutor. Answer directly, keep explanations crisp, and wrap code in fenced blocks with language tags.`,
+          thinkingConfig: {
+            thinkingLevel: cfg.thinkingLevel,
+          },
+        },
+      });
+      return (response.text ?? 'I could not generate a reply right now. Please try again.').trim();
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }

@@ -15,14 +15,19 @@ import {
   optimizeCodeWithAi,
 } from './server/ai.ts';
 import {
+  handleAdminClaim,
+  handleAdminStatus,
+  handleAdminUnlock,
   handleChangePassword,
   handleCreateDemoSession,
   handleForgotPassword,
+  handleGetAdminLogins,
   handleGetProfile,
   handleLogin,
   handleRegister,
   handleResetPassword,
   handleUpdateProfile,
+  requireAdminAccess,
   requireAuth,
   type AuthenticatedRequest,
 } from './server/auth.ts';
@@ -101,6 +106,30 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
 
+  // Strict origin-allowlist CORS for optional cross-origin frontend (e.g. GitHub Pages -> Render/Cloud Run API)
+  const allowedOrigins = new Set(
+    (process.env.ALLOWED_ORIGIN || '')
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+  if (allowedOrigins.size > 0) {
+    app.use('/api', (req, res, next) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+      if (origin && allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Token');
+      }
+      if (req.method === 'OPTIONS') {
+        res.sendStatus(204);
+        return;
+      }
+      next();
+    });
+  }
+
   // Rate limiters
   const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -140,6 +169,12 @@ async function startServer() {
   app.get('/api/auth/me', requireAuth, handleGetProfile);
   app.put('/api/auth/profile', requireAuth, handleUpdateProfile);
   app.post('/api/auth/change-password', requireAuth, handleChangePassword);
+
+  // Admin Database Logins Viewer (protected by user auth + server-verified admin passcode)
+  app.get('/api/admin/status', requireAuth, handleAdminStatus);
+  app.post('/api/admin/claim', requireAuth, authLimiter, handleAdminClaim);
+  app.post('/api/admin/unlock', requireAuth, authLimiter, handleAdminUnlock);
+  app.get('/api/admin/logins', requireAuth, requireAdminAccess, handleGetAdminLogins);
 
   // Dashboard analytics
   app.get('/api/dashboard/stats', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -446,7 +481,7 @@ async function startServer() {
       const result = await executeCode({ language, code, stdin, compileOnly });
 
       // Record execution metrics for dashboard analytics
-      if (result.stage !== 'unavailable') {
+      if (result.stage !== 'unavailable' && result.stage !== 'mismatch') {
         const errorCount = result.success
           ? 0
           : Math.max(1, result.diagnostics.filter((d) => d.severity === 'error').length);

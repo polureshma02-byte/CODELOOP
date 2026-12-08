@@ -2,7 +2,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
-import { db, mapUserRow, seedStarterWorkspaceForUser, type DbUserRow } from './db.ts';
+import { db, mapUserRow, recordLoginEvent, seedStarterWorkspaceForUser, type DbUserRow } from './db.ts';
 
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 const JWT_EXPIRES_IN = '7d';
@@ -30,7 +30,7 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
 
   const token = authHeader.slice(7).trim();
   try {
-    const payload = jwt.verify(token, JWT_SECRET) as { sub: number; email: string; name: string };
+    const payload = jwt.verify(token, JWT_SECRET) as unknown as { sub: number; email: string; name: string };
     const row = db.prepare('SELECT id, email, name FROM users WHERE id = ?').get(payload.sub) as
       | { id: number; email: string; name: string }
       | undefined;
@@ -74,11 +74,16 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
 
     const passwordHash = await bcrypt.hash(password, 10);
     const result = db
-      .prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)')
+      .prepare('INSERT INTO users (name, email, password_hash, is_demo) VALUES (?, ?, ?, 0)')
       .run(name, email, passwordHash);
 
     const userId = Number(result.lastInsertRowid);
-    seedStarterWorkspaceForUser(userId);
+    recordLoginEvent({
+      userId,
+      eventType: 'register',
+      ipAddress: getClientIp(req),
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+    });
 
     const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as DbUserRow;
     const token = signToken({ id: userRow.id, email: userRow.email, name: userRow.name });
@@ -112,15 +117,23 @@ export async function handleLogin(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const token = signToken({ id: userRow.id, email: userRow.email, name: userRow.name });
-    res.json({ token, user: mapUserRow(userRow) });
+    recordLoginEvent({
+      userId: userRow.id,
+      eventType: 'login',
+      ipAddress: getClientIp(req),
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+    });
+
+    const refreshed = db.prepare('SELECT * FROM users WHERE id = ?').get(userRow.id) as DbUserRow;
+    const token = signToken({ id: refreshed.id, email: refreshed.email, name: refreshed.name });
+    res.json({ token, user: mapUserRow(refreshed) });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Unable to sign in right now.' });
   }
 }
 
-export async function handleCreateDemoSession(_req: Request, res: Response): Promise<void> {
+export async function handleCreateDemoSession(req: Request, res: Response): Promise<void> {
   try {
     const suffix = crypto.randomBytes(3).toString('hex');
     const email = `demo-${suffix}@codeloop.student`;
@@ -128,7 +141,7 @@ export async function handleCreateDemoSession(_req: Request, res: Response): Pro
     const passwordHash = await bcrypt.hash(randomPass, 10);
 
     const result = db
-      .prepare('INSERT INTO users (name, email, password_hash, bio) VALUES (?, ?, ?, ?)')
+      .prepare('INSERT INTO users (name, email, password_hash, bio, is_demo) VALUES (?, ?, ?, ?, 1)')
       .run(
         'Aarav Sharma (Demo)',
         email,
@@ -138,6 +151,12 @@ export async function handleCreateDemoSession(_req: Request, res: Response): Pro
 
     const userId = Number(result.lastInsertRowid);
     seedStarterWorkspaceForUser(userId);
+    recordLoginEvent({
+      userId,
+      eventType: 'demo',
+      ipAddress: getClientIp(req),
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+    });
 
     const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as DbUserRow;
     const token = signToken({ id: userRow.id, email: userRow.email, name: userRow.name });
@@ -300,5 +319,221 @@ export async function handleChangePassword(req: AuthenticatedRequest, res: Respo
   } catch (err) {
     console.error('Change password error:', err);
     res.status(500).json({ error: 'Unable to update password.' });
+  }
+}
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function getEnvAdminPasscode(): string {
+  return (process.env.ADMIN_PASSCODE || '').trim();
+}
+
+function getClaimedAdminHash(): string | null {
+  const row = db.prepare(`SELECT value FROM app_settings WHERE key = 'admin_passcode_hash'`).get() as
+    | { value: string }
+    | undefined;
+  return row ? row.value : null;
+}
+
+function signAdminToken(userId: number): string {
+  return jwt.sign({ sub: userId, scope: 'admin-logins' }, JWT_SECRET, { expiresIn: '2h' });
+}
+
+function timingSafeCompareText(a: string, b: string): boolean {
+  const aBuf = crypto.createHash('sha256').update(a).digest();
+  const bBuf = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+export function handleAdminStatus(_req: AuthenticatedRequest, res: Response): void {
+  const configuredViaEnv = getEnvAdminPasscode().length > 0;
+  const hasClaimedPasscode = Boolean(getClaimedAdminHash());
+  res.json({
+    configuredViaEnv,
+    needsSetup: !configuredViaEnv && !hasClaimedPasscode,
+  });
+}
+
+export async function handleAdminClaim(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    if (getEnvAdminPasscode().length > 0) {
+      res.status(409).json({ error: 'Admin passcode is already managed via server environment settings.' });
+      return;
+    }
+
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (passcode.length < 8 || passcode.length > 128) {
+      res.status(400).json({ error: 'Admin passcode must be between 8 and 128 characters.' });
+      return;
+    }
+
+    const hash = await bcrypt.hash(passcode, 10);
+    const info = db
+      .prepare(`INSERT OR IGNORE INTO app_settings (key, value) VALUES ('admin_passcode_hash', ?)`)
+      .run(hash);
+
+    if (info.changes === 0) {
+      res.status(409).json({ error: 'Admin passcode has already been claimed. Please sign in with the existing passcode.' });
+      return;
+    }
+
+    const adminToken = signAdminToken(req.user!.id);
+    res.status(201).json({ adminToken, message: 'Admin database viewer passcode configured.' });
+  } catch (err) {
+    console.error('Admin claim error:', err);
+    res.status(500).json({ error: 'Unable to configure admin passcode.' });
+  }
+}
+
+export async function handleAdminUnlock(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!passcode) {
+      res.status(400).json({ error: 'Admin passcode is required.' });
+      return;
+    }
+
+    const envPasscode = getEnvAdminPasscode();
+    let valid = false;
+
+    if (envPasscode.length > 0) {
+      // Server environment passcode always overrides any claimed fallback hash
+      valid = timingSafeCompareText(passcode, envPasscode);
+    } else {
+      const claimedHash = getClaimedAdminHash();
+      if (!claimedHash) {
+        res.status(409).json({ error: 'Admin passcode has not been set up yet.' });
+        return;
+      }
+      valid = await bcrypt.compare(passcode, claimedHash);
+    }
+
+    if (!valid) {
+      res.status(403).json({ error: 'Incorrect admin passcode.' });
+      return;
+    }
+
+    const adminToken = signAdminToken(req.user!.id);
+    res.json({ adminToken });
+  } catch (err) {
+    console.error('Admin unlock error:', err);
+    res.status(500).json({ error: 'Unable to verify admin passcode.' });
+  }
+}
+
+export function requireAdminAccess(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const adminToken = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
+  if (!adminToken) {
+    res.status(403).json({ error: 'Admin unlock required to view database logins.' });
+    return;
+  }
+
+  try {
+    const payload = jwt.verify(adminToken, JWT_SECRET) as unknown as { sub: number; scope?: string };
+    if (payload.scope !== 'admin-logins' || payload.sub !== req.user?.id) {
+      res.status(403).json({ error: 'Invalid admin session. Please unlock again.' });
+      return;
+    }
+    next();
+  } catch {
+    res.status(403).json({ error: 'Admin session expired. Please unlock again.' });
+  }
+}
+
+export function handleGetAdminLogins(_req: AuthenticatedRequest, res: Response): void {
+  try {
+    const users = db
+      .prepare(
+        `SELECT u.id,
+                u.name,
+                u.email,
+                COALESCE(u.is_demo, CASE WHEN u.email LIKE 'demo-%@codeloop.student' THEN 1 ELSE 0 END) as isDemo,
+                u.default_language as defaultLanguage,
+                u.created_at as createdAt,
+                COALESCE(u.last_login_at, u.created_at) as lastLoginAt,
+                COALESCE(u.login_count, 1) as loginCount,
+                (SELECT COUNT(*) FROM programs p WHERE p.user_id = u.id) as programCount,
+                (SELECT COUNT(*) FROM executions e WHERE e.user_id = u.id) as executionCount
+         FROM users u
+         ORDER BY COALESCE(u.last_login_at, u.created_at) DESC, u.id DESC
+         LIMIT 500`
+      )
+      .all() as {
+        id: number;
+        name: string;
+        email: string;
+        isDemo: number;
+        defaultLanguage: string;
+        createdAt: string;
+        lastLoginAt: string | null;
+        loginCount: number;
+        programCount: number;
+        executionCount: number;
+      }[];
+
+    const recentLogins = db
+      .prepare(
+        `SELECT l.id,
+                l.user_id as userId,
+                u.name as userName,
+                u.email as userEmail,
+                COALESCE(u.is_demo, CASE WHEN u.email LIKE 'demo-%@codeloop.student' THEN 1 ELSE 0 END) as isDemo,
+                l.event_type as eventType,
+                l.ip_address as ipAddress,
+                l.user_agent as userAgent,
+                l.created_at as createdAt
+         FROM login_events l
+         JOIN users u ON u.id = l.user_id
+         ORDER BY l.id DESC
+         LIMIT 150`
+      )
+      .all() as {
+        id: number;
+        userId: number;
+        userName: string;
+        userEmail: string;
+        isDemo: number;
+        eventType: 'register' | 'login' | 'demo';
+        ipAddress: string;
+        userAgent: string;
+        createdAt: string;
+      }[];
+
+    const totalEventsRow = db.prepare('SELECT COUNT(*) as c FROM login_events').get() as { c: number };
+    const activeTodayRow = db
+      .prepare(`SELECT COUNT(*) as c FROM users WHERE date(COALESCE(last_login_at, created_at)) = date('now')`)
+      .get() as { c: number };
+
+    const formattedUsers = users.map((u) => ({
+      ...u,
+      isDemo: Boolean(u.isDemo),
+    }));
+
+    const registeredUsers = formattedUsers.filter((u) => !u.isDemo).length;
+    const demoUsers = formattedUsers.length - registeredUsers;
+
+    res.json({
+      summary: {
+        totalUsers: formattedUsers.length,
+        registeredUsers,
+        demoUsers,
+        totalLoginEvents: totalEventsRow.c,
+        activeToday: activeTodayRow.c,
+      },
+      users: formattedUsers,
+      recentLogins: recentLogins.map((r) => ({
+        ...r,
+        isDemo: Boolean(r.isDemo),
+      })),
+    });
+  } catch (err) {
+    console.error('Admin logins fetch error:', err);
+    res.status(500).json({ error: 'Unable to load database login records.' });
   }
 }

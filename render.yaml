@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: codeloop
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: SQLITE_DB_PATH
+        value: /app/data/codeloop.db
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_PASSCODE
+        sync: false
+      - key: ALLOWED_ORIGIN
+        sync: false

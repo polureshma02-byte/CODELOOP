@@ -15,7 +15,45 @@ export type NavSection =
   | 'assistant'
   | 'history'
   | 'practice'
+  | 'logins'
   | 'settings';
+
+export interface AdminDatabaseUser {
+  id: number;
+  name: string;
+  email: string;
+  isDemo: boolean;
+  defaultLanguage: SupportedLanguage;
+  createdAt: string;
+  lastLoginAt: string | null;
+  loginCount: number;
+  programCount: number;
+  executionCount: number;
+}
+
+export interface AdminLoginEvent {
+  id: number;
+  userId: number;
+  userName: string;
+  userEmail: string;
+  isDemo: boolean;
+  eventType: 'register' | 'login' | 'demo';
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+}
+
+export interface AdminLoginsResponse {
+  summary: {
+    totalUsers: number;
+    registeredUsers: number;
+    demoUsers: number;
+    totalLoginEvents: number;
+    activeToday: number;
+  };
+  users: AdminDatabaseUser[];
+  recentLogins: AdminLoginEvent[];
+}
 
 export interface UserProfile {
   id: number;
@@ -39,7 +77,8 @@ export interface CompilerDiagnostic {
 
 export interface ExecutionResult {
   success: boolean;
-  stage: 'compile' | 'runtime' | 'unavailable';
+  stage: 'compile' | 'runtime' | 'unavailable' | 'mismatch';
+  detectedLanguage?: SupportedLanguage;
   stdout: string;
   stderr: string;
   exitCode: number | null;
@@ -195,6 +234,8 @@ export interface ChatMessage {
 
 export interface PracticeChallenge {
   id: string;
+  level: 1 | 2 | 3 | 4 | 5;
+  levelName: string;
   title: string;
   difficulty: DifficultyLevel;
   category: string;
@@ -211,6 +252,8 @@ export interface PracticeChallenge {
 
 export interface PracticeQuiz {
   id: string;
+  level: 1 | 2 | 3 | 4 | 5;
+  levelName: string;
   title: string;
   difficulty: DifficultyLevel;
   topic: string;

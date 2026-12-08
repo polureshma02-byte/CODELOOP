@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { detectLanguageMismatch } from '../src/lib/languageDetect.ts';
 import type { CompilerDiagnostic, ExecutionResult, SupportedLanguage, TestCaseItem, TestRunResult } from '../src/types.ts';
 
 const ALLOWED_LANGUAGES = new Set<SupportedLanguage>(['c', 'cpp', 'python', 'java', 'javascript']);
@@ -235,6 +236,32 @@ export async function executeCode(params: {
     throw new Error('Standard input exceeds maximum allowed size (16 KB).');
   }
 
+  // Instant language-mismatch guard before invoking compiler/runtime
+  const mismatch = detectLanguageMismatch(language, code);
+  if (mismatch) {
+    return {
+      success: false,
+      stage: 'mismatch',
+      detectedLanguage: mismatch.detected,
+      stdout: '',
+      stderr: `${mismatch.message} Switch the language selector to ${mismatch.detectedLabel} and run again.`,
+      exitCode: 1,
+      timedOut: false,
+      executionTimeMs: 0,
+      compileTimeMs: 0,
+      memoryKb: null,
+      diagnostics: [
+        {
+          line: 1,
+          column: null,
+          severity: 'error',
+          message: mismatch.message,
+        },
+      ],
+      runtimeVersion: runtimeCapabilities[language].version,
+    };
+  }
+
   const cap = runtimeCapabilities[language];
   if (!cap.available) {
     return {
@@ -263,11 +290,12 @@ export async function executeCode(params: {
       const binaryFile = path.join(sandboxDir, 'program');
       fs.writeFileSync(sourceFile, code, 'utf8');
 
+      // Use -O0 for fast interactive compilation instead of heavy -O2 passes
       const compilerCmd = language === 'c' ? 'gcc' : 'g++';
       const compilerArgs =
         language === 'c'
-          ? ['-O2', '-Wall', '-Wextra', sourceFile, '-o', binaryFile, '-lm']
-          : ['-std=c++17', '-O2', '-Wall', '-Wextra', sourceFile, '-o', binaryFile];
+          ? ['-O0', '-Wall', sourceFile, '-o', binaryFile, '-lm']
+          : ['-std=c++17', '-O0', '-Wall', sourceFile, '-o', binaryFile];
 
       const compileRes = await runIsolatedProcess(compilerCmd, compilerArgs, {
         cwd: sandboxDir,
@@ -334,30 +362,27 @@ export async function executeCode(params: {
       const sourceFile = path.join(sandboxDir, 'main.py');
       fs.writeFileSync(sourceFile, code, 'utf8');
 
-      // Syntax check first via py_compile
-      const checkRes = await runIsolatedProcess('python3', ['-I', '-m', 'py_compile', sourceFile], {
-        cwd: sandboxDir,
-        timeoutMs: COMPILE_TIMEOUT_MS,
-      });
-
-      const cleanCheckStderr = checkRes.stderr.replaceAll(sandboxDir + '/', '');
-      if (checkRes.exitCode !== 0 || checkRes.timedOut) {
-        return {
-          success: false,
-          stage: 'compile',
-          stdout: checkRes.stdout,
-          stderr: cleanCheckStderr || 'Python syntax error.',
-          exitCode: checkRes.exitCode,
-          timedOut: checkRes.timedOut,
-          executionTimeMs: 0,
-          compileTimeMs: checkRes.durationMs,
-          memoryKb: null,
-          diagnostics: parseDiagnostics('python', cleanCheckStderr),
-          runtimeVersion: cap.version,
-        };
-      }
-
       if (compileOnly) {
+        const checkRes = await runIsolatedProcess('python3', ['-I', '-m', 'py_compile', sourceFile], {
+          cwd: sandboxDir,
+          timeoutMs: COMPILE_TIMEOUT_MS,
+        });
+        const cleanCheckStderr = checkRes.stderr.replaceAll(sandboxDir + '/', '');
+        if (checkRes.exitCode !== 0 || checkRes.timedOut) {
+          return {
+            success: false,
+            stage: 'compile',
+            stdout: checkRes.stdout,
+            stderr: cleanCheckStderr || 'Python syntax error.',
+            exitCode: checkRes.exitCode,
+            timedOut: checkRes.timedOut,
+            executionTimeMs: 0,
+            compileTimeMs: checkRes.durationMs,
+            memoryKb: null,
+            diagnostics: parseDiagnostics('python', cleanCheckStderr),
+            runtimeVersion: cap.version,
+          };
+        }
         return {
           success: true,
           stage: 'compile',
@@ -373,22 +398,24 @@ export async function executeCode(params: {
         };
       }
 
+      // Single-process execution (python3 reports syntax errors directly with line numbers)
       const runRes = await runIsolatedProcess('python3', ['-I', sourceFile], {
         cwd: sandboxDir,
         stdin,
         timeoutMs: RUN_TIMEOUT_MS,
       });
       const cleanRunStderr = runRes.stderr.replaceAll(sandboxDir + '/', '');
+      const isSyntaxErr = /SyntaxError:|IndentationError:|TabError:/.test(cleanRunStderr);
 
       return {
         success: runRes.exitCode === 0 && !runRes.timedOut,
-        stage: 'runtime',
+        stage: isSyntaxErr ? 'compile' : 'runtime',
         stdout: runRes.stdout,
         stderr: cleanRunStderr,
         exitCode: runRes.exitCode,
         timedOut: runRes.timedOut,
         executionTimeMs: runRes.durationMs,
-        compileTimeMs: checkRes.durationMs,
+        compileTimeMs: 0,
         memoryKb: runRes.memoryKb,
         diagnostics: parseDiagnostics('python', cleanRunStderr),
         runtimeVersion: cap.version,
@@ -399,29 +426,27 @@ export async function executeCode(params: {
       const sourceFile = path.join(sandboxDir, 'main.js');
       fs.writeFileSync(sourceFile, code, 'utf8');
 
-      const checkRes = await runIsolatedProcess('node', ['--check', sourceFile], {
-        cwd: sandboxDir,
-        timeoutMs: COMPILE_TIMEOUT_MS,
-      });
-      const cleanCheckStderr = checkRes.stderr.replaceAll(sandboxDir + '/', '');
-
-      if (checkRes.exitCode !== 0 || checkRes.timedOut) {
-        return {
-          success: false,
-          stage: 'compile',
-          stdout: '',
-          stderr: cleanCheckStderr || 'JavaScript syntax error.',
-          exitCode: checkRes.exitCode,
-          timedOut: checkRes.timedOut,
-          executionTimeMs: 0,
-          compileTimeMs: checkRes.durationMs,
-          memoryKb: null,
-          diagnostics: parseDiagnostics('javascript', cleanCheckStderr),
-          runtimeVersion: cap.version,
-        };
-      }
-
       if (compileOnly) {
+        const checkRes = await runIsolatedProcess('node', ['--check', sourceFile], {
+          cwd: sandboxDir,
+          timeoutMs: COMPILE_TIMEOUT_MS,
+        });
+        const cleanCheckStderr = checkRes.stderr.replaceAll(sandboxDir + '/', '');
+        if (checkRes.exitCode !== 0 || checkRes.timedOut) {
+          return {
+            success: false,
+            stage: 'compile',
+            stdout: '',
+            stderr: cleanCheckStderr || 'JavaScript syntax error.',
+            exitCode: checkRes.exitCode,
+            timedOut: checkRes.timedOut,
+            executionTimeMs: 0,
+            compileTimeMs: checkRes.durationMs,
+            memoryKb: null,
+            diagnostics: parseDiagnostics('javascript', cleanCheckStderr),
+            runtimeVersion: cap.version,
+          };
+        }
         return {
           success: true,
           stage: 'compile',
@@ -437,22 +462,24 @@ export async function executeCode(params: {
         };
       }
 
+      // Single-process execution (node reports syntax errors directly with line numbers)
       const runRes = await runIsolatedProcess('node', ['--disallow-code-generation-from-strings', sourceFile], {
         cwd: sandboxDir,
         stdin,
         timeoutMs: RUN_TIMEOUT_MS,
       });
       const cleanRunStderr = runRes.stderr.replaceAll(sandboxDir + '/', '');
+      const isSyntaxErr = /SyntaxError:/.test(cleanRunStderr);
 
       return {
         success: runRes.exitCode === 0 && !runRes.timedOut,
-        stage: 'runtime',
+        stage: isSyntaxErr ? 'compile' : 'runtime',
         stdout: runRes.stdout,
         stderr: cleanRunStderr,
         exitCode: runRes.exitCode,
         timedOut: runRes.timedOut,
         executionTimeMs: runRes.durationMs,
-        compileTimeMs: checkRes.durationMs,
+        compileTimeMs: 0,
         memoryKb: runRes.memoryKb,
         diagnostics: parseDiagnostics('javascript', cleanRunStderr),
         runtimeVersion: cap.version,
@@ -538,43 +565,137 @@ function normalizeOutput(val: string): string {
     .trim();
 }
 
+/**
+ * Compiles once in a single sandbox directory and runs all test cases in parallel
+ * for fast multi-case test evaluation.
+ */
 export async function runTestSuite(
   language: SupportedLanguage,
   code: string,
   testCases: TestCaseItem[]
 ): Promise<{ compiled: boolean; compileError: string; results: TestRunResult[] }> {
-  // Compile check first so we fail fast on compilation errors
-  const check = await executeCode({ language, code, compileOnly: true });
-  if (!check.success) {
-    return {
-      compiled: false,
-      compileError: check.stderr || 'Compilation failed.',
-      results: testCases.map((tc) => ({
-        ...tc,
-        actualOutput: '',
-        stderr: check.stderr,
-        passed: false,
-        executionTimeMs: 0,
-        timedOut: false,
-      })),
-    };
-  }
+  const limitedCases = testCases.slice(0, 15);
 
-  const results: TestRunResult[] = [];
-  for (const tc of testCases.slice(0, 15)) {
-    const res = await executeCode({ language, code, stdin: tc.input });
-    const actualNorm = normalizeOutput(res.stdout);
-    const expectedNorm = normalizeOutput(tc.expectedOutput);
-    const passed = res.success && actualNorm === expectedNorm;
-    results.push({
+  const failAll = (errorMsg: string) => ({
+    compiled: false,
+    compileError: errorMsg,
+    results: limitedCases.map((tc) => ({
       ...tc,
-      actualOutput: res.stdout.trim(),
-      stderr: res.stderr.trim(),
-      passed,
-      executionTimeMs: res.executionTimeMs,
-      timedOut: res.timedOut,
-    });
+      actualOutput: '',
+      stderr: errorMsg,
+      passed: false,
+      executionTimeMs: 0,
+      timedOut: false,
+    })),
+  });
+
+  if (!ALLOWED_LANGUAGES.has(language)) {
+    return failAll(`Unsupported language: ${language}`);
   }
 
-  return { compiled: true, compileError: '', results };
+  const mismatch = detectLanguageMismatch(language, code);
+  if (mismatch) {
+    return failAll(`${mismatch.message} Switch to ${mismatch.detectedLabel} and try again.`);
+  }
+
+  const cap = runtimeCapabilities[language];
+  if (!cap.available) {
+    return failAll(
+      language === 'java'
+        ? 'OpenJDK (javac/java) is not installed in this preview container.'
+        : `${language} runtime is not available on this server.`
+    );
+  }
+
+  const sandboxDir = createSandboxDir();
+
+  try {
+    let runCmd = '';
+    let runArgs: string[] = [];
+
+    if (language === 'c' || language === 'cpp') {
+      const sourceFile = path.join(sandboxDir, language === 'c' ? 'main.c' : 'main.cpp');
+      const binaryFile = path.join(sandboxDir, 'program');
+      fs.writeFileSync(sourceFile, code, 'utf8');
+      const compilerCmd = language === 'c' ? 'gcc' : 'g++';
+      const compilerArgs =
+        language === 'c'
+          ? ['-O0', '-Wall', sourceFile, '-o', binaryFile, '-lm']
+          : ['-std=c++17', '-O0', '-Wall', sourceFile, '-o', binaryFile];
+      const compileRes = await runIsolatedProcess(compilerCmd, compilerArgs, {
+        cwd: sandboxDir,
+        timeoutMs: COMPILE_TIMEOUT_MS,
+      });
+      if (compileRes.exitCode !== 0 || compileRes.timedOut) {
+        return failAll(compileRes.stderr.replaceAll(sandboxDir + '/', '') || 'Compilation failed.');
+      }
+      runCmd = binaryFile;
+      runArgs = [];
+    } else if (language === 'python') {
+      const sourceFile = path.join(sandboxDir, 'main.py');
+      fs.writeFileSync(sourceFile, code, 'utf8');
+      const checkRes = await runIsolatedProcess('python3', ['-I', '-m', 'py_compile', sourceFile], {
+        cwd: sandboxDir,
+        timeoutMs: COMPILE_TIMEOUT_MS,
+      });
+      if (checkRes.exitCode !== 0 || checkRes.timedOut) {
+        return failAll(checkRes.stderr.replaceAll(sandboxDir + '/', '') || 'Python syntax error.');
+      }
+      runCmd = 'python3';
+      runArgs = ['-I', sourceFile];
+    } else if (language === 'javascript') {
+      const sourceFile = path.join(sandboxDir, 'main.js');
+      fs.writeFileSync(sourceFile, code, 'utf8');
+      const checkRes = await runIsolatedProcess('node', ['--check', sourceFile], {
+        cwd: sandboxDir,
+        timeoutMs: COMPILE_TIMEOUT_MS,
+      });
+      if (checkRes.exitCode !== 0 || checkRes.timedOut) {
+        return failAll(checkRes.stderr.replaceAll(sandboxDir + '/', '') || 'JavaScript syntax error.');
+      }
+      runCmd = 'node';
+      runArgs = ['--disallow-code-generation-from-strings', sourceFile];
+    } else {
+      const sourceFile = path.join(sandboxDir, 'Main.java');
+      fs.writeFileSync(sourceFile, code, 'utf8');
+      const compileRes = await runIsolatedProcess('javac', [sourceFile], {
+        cwd: sandboxDir,
+        timeoutMs: COMPILE_TIMEOUT_MS,
+      });
+      if (compileRes.exitCode !== 0 || compileRes.timedOut) {
+        return failAll(compileRes.stderr.replaceAll(sandboxDir + '/', '') || 'Java compilation failed.');
+      }
+      runCmd = 'java';
+      runArgs = ['-Xmx128m', '-cp', sandboxDir, 'Main'];
+    }
+
+    const results = await Promise.all(
+      limitedCases.map(async (tc): Promise<TestRunResult> => {
+        const runRes = await runIsolatedProcess(runCmd, runArgs, {
+          cwd: sandboxDir,
+          stdin: tc.input,
+          timeoutMs: RUN_TIMEOUT_MS,
+        });
+        const actualNorm = normalizeOutput(runRes.stdout);
+        const expectedNorm = normalizeOutput(tc.expectedOutput);
+        const passed = runRes.exitCode === 0 && !runRes.timedOut && actualNorm === expectedNorm;
+        return {
+          ...tc,
+          actualOutput: runRes.stdout.trim(),
+          stderr: runRes.stderr.replaceAll(sandboxDir + '/', '').trim(),
+          passed,
+          executionTimeMs: runRes.durationMs,
+          timedOut: runRes.timedOut,
+        };
+      })
+    );
+
+    return { compiled: true, compileError: '', results };
+  } finally {
+    try {
+      fs.rmSync(sandboxDir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
 }

@@ -107,7 +107,7 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
 
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '1mb' }));
 
   // Strict origin-allowlist CORS for optional cross-origin frontend (e.g. GitHub Pages -> Render/Cloud Run API)
   const allowedOrigins = new Set(
@@ -482,6 +482,51 @@ async function startServer() {
     res.json({ versions });
   });
 
+  // Execution History routes (scoped strictly to authenticated user)
+  app.get('/api/executions', requireAuth, (req: AuthenticatedRequest, res) => {
+    const userId = req.user!.id;
+    const language = typeof req.query.language === 'string' ? req.query.language.trim().toLowerCase() : '';
+
+    let query = `
+      SELECT id, program_id as programId, language, status, stage,
+             code, stdin, stdout, stderr, error_count as errorCount,
+             score, execution_time_ms as executionTimeMs, created_at as createdAt
+      FROM executions
+      WHERE user_id = ?
+    `;
+    const params: unknown[] = [userId];
+
+    if (language && ALLOWED_LANGUAGES.has(language as SupportedLanguage)) {
+      query += ' AND language = ?';
+      params.push(language);
+    }
+
+    query += ' ORDER BY id DESC LIMIT 100';
+    const executions = db.prepare(query).all(...params);
+    res.json({ executions });
+  });
+
+  app.delete('/api/executions/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const userId = req.user!.id;
+    const execId = Number(req.params.id);
+    if (!Number.isInteger(execId)) {
+      res.status(400).json({ error: 'Invalid execution ID.' });
+      return;
+    }
+
+    const result = db.prepare('DELETE FROM executions WHERE id = ? AND user_id = ?').run(execId, userId);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Execution record not found.' });
+      return;
+    }
+    res.json({ deleted: true });
+  });
+
+  app.delete('/api/executions', requireAuth, (req: AuthenticatedRequest, res) => {
+    db.prepare('DELETE FROM executions WHERE user_id = ?').run(req.user!.id);
+    res.json({ cleared: true });
+  });
+
   // Real Compiler & Execution routes
   app.post('/api/compiler/run', requireAuth, compilerLimiter, async (req: AuthenticatedRequest, res) => {
     try {
@@ -513,9 +558,21 @@ async function startServer() {
           : Math.max(1, result.diagnostics.filter((d) => d.severity === 'error').length);
 
         db.prepare(
-          `INSERT INTO executions (user_id, program_id, language, status, error_count, execution_time_ms)
-           VALUES (?, ?, ?, ?, ?, ?)`
-        ).run(req.user!.id, programId, language, result.success ? 'passed' : 'failed', errorCount, result.executionTimeMs);
+          `INSERT INTO executions (user_id, program_id, language, status, stage, code, stdin, stdout, stderr, error_count, execution_time_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          req.user!.id,
+          programId,
+          language,
+          result.success ? 'passed' : 'failed',
+          result.stage,
+          code.slice(0, 32000),
+          stdin.slice(0, 16000),
+          result.stdout.slice(0, 16000),
+          result.stderr.slice(0, 16000),
+          errorCount,
+          result.executionTimeMs
+        );
 
         if (programId) {
           db.prepare(

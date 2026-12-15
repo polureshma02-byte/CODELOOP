@@ -7,11 +7,16 @@ import { detectLanguageMismatch } from '../src/lib/languageDetect.ts';
 import type { CompilerDiagnostic, ExecutionResult, SupportedLanguage, TestCaseItem, TestRunResult } from '../src/types.ts';
 
 const ALLOWED_LANGUAGES = new Set<SupportedLanguage>(['c', 'cpp', 'python', 'java', 'javascript']);
-const COMPILE_TIMEOUT_MS = 8000;
-const RUN_TIMEOUT_MS = 4000;
-const MAX_OUTPUT_BYTES = 64 * 1024;
-const MAX_CODE_BYTES = 50 * 1024;
-const MAX_STDIN_BYTES = 16 * 1024;
+const COMPILE_TIMEOUT_MS = 12000;
+const RUN_TIMEOUT_MS = 6000;
+const RUN_CPU_LIMIT_SEC = 6;
+const MAX_FSIZE_BYTES = 10 * 1024 * 1024; // 10 MB max file creation inside isolated sandbox dir
+const MAX_AS_BYTES = 512 * 1024 * 1024; // 512 MB virtual memory limit for C/C++/Python
+const MAX_OUTPUT_BYTES = 256 * 1024; // 256 KB stdout/stderr cap
+const MAX_CODE_BYTES = 256 * 1024; // 256 KB source code cap
+const MAX_STDIN_BYTES = 512 * 1024; // 512 KB stdin cap (supports large arrays & multiline inputs)
+const WANDBOX_API_URL = 'https://wandbox.org/api/compile.json';
+const WANDBOX_JAVA_COMPILERS = ['openjdk-jdk-22+36', 'openjdk-jdk-21+35'] as const;
 
 interface ToolInfo {
   available: boolean;
@@ -37,12 +42,17 @@ function probeTool(cmd: string, args: string[]): ToolInfo {
   }
 }
 
+const localJavaProbe = probeTool('javac', ['-version']);
+const hasPrlimit = probeTool('prlimit', ['--version']).available;
+
 export const runtimeCapabilities: Record<SupportedLanguage, ToolInfo> = {
   c: probeTool('gcc', ['--version']),
   cpp: probeTool('g++', ['--version']),
   python: probeTool('python3', ['--version']),
   javascript: probeTool('node', ['--version']),
-  java: probeTool('javac', ['-version']),
+  java: localJavaProbe.available
+    ? localJavaProbe
+    : { available: true, version: 'OpenJDK 22 (Sandbox Compiler)' },
 };
 
 function sanitizeEnv(workDir: string): NodeJS.ProcessEnv {
@@ -53,6 +63,7 @@ function sanitizeEnv(workDir: string): NodeJS.ProcessEnv {
     LANG: 'C.UTF-8',
     LC_ALL: 'C.UTF-8',
     PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONUNBUFFERED: '1',
   };
 }
 
@@ -60,15 +71,42 @@ interface SpawnOutcome {
   stdout: string;
   stderr: string;
   exitCode: number | null;
+  signal: NodeJS.Signals | null;
   timedOut: boolean;
   durationMs: number;
   memoryKb: number | null;
 }
 
+interface ProcessLimits {
+  applyAddressSpaceLimit?: boolean;
+  applyRunLimits?: boolean;
+}
+
+function describeSignal(signal: NodeJS.Signals | null): string {
+  switch (signal) {
+    case 'SIGSEGV':
+      return 'Runtime error: Segmentation fault (SIGSEGV — invalid memory access or stack overflow).';
+    case 'SIGFPE':
+      return 'Runtime error: Arithmetic exception (SIGFPE — division or modulo by zero).';
+    case 'SIGABRT':
+      return 'Runtime error: Program aborted (SIGABRT — assertion failed or memory corruption).';
+    case 'SIGXCPU':
+      return `Execution terminated: CPU time limit (${RUN_CPU_LIMIT_SEC}s) exceeded.`;
+    case 'SIGXFSZ':
+      return 'Execution terminated: File size limit (10 MB) exceeded.';
+    case 'SIGKILL':
+      return 'Execution terminated: Memory or resource limit exceeded (killed by OS).';
+    case 'SIGBUS':
+      return 'Runtime error: Bus error (SIGBUS — misaligned or invalid memory access).';
+    default:
+      return signal ? `Process terminated by signal ${signal}.` : '';
+  }
+}
+
 function runIsolatedProcess(
   command: string,
   args: string[],
-  options: { cwd: string; stdin?: string; timeoutMs: number }
+  options: { cwd: string; stdin?: string; timeoutMs: number; limits?: ProcessLimits }
 ): Promise<SpawnOutcome> {
   return new Promise((resolve) => {
     const start = process.hrtime.bigint();
@@ -78,17 +116,53 @@ function runIsolatedProcess(
     let stderrTruncated = false;
     let timedOut = false;
 
-    const child = spawn(command, args, {
+    let spawnCmd = command;
+    let spawnArgs = args;
+
+    // Enforce OS-level CPU, file-size, and memory limits via prlimit (shell: false)
+    if (hasPrlimit && options.limits?.applyRunLimits) {
+      const limitArgs = [
+        `--cpu=${RUN_CPU_LIMIT_SEC}`,
+        `--fsize=${MAX_FSIZE_BYTES}`,
+      ];
+      if (options.limits.applyAddressSpaceLimit) {
+        limitArgs.push(`--as=${MAX_AS_BYTES}`);
+      }
+      spawnCmd = 'prlimit';
+      spawnArgs = [...limitArgs, '--', command, ...args];
+    }
+
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd: options.cwd,
       env: sanitizeEnv(options.cwd),
       shell: false,
+      detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    const killProcessGroup = () => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch {
+          // Fall back to direct child kill if process group already exited
+        }
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore already-dead process
+      }
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killProcessGroup();
     }, options.timeoutMs);
+
+    // Prevent unhandled EPIPE if the program exits before consuming large stdin
+    child.stdin.on('error', () => {});
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdout.length < MAX_OUTPUT_BYTES) {
@@ -117,24 +191,31 @@ function runIsolatedProcess(
         stdout,
         stderr: stderr ? `${stderr}\n${err.message}` : err.message,
         exitCode: 1,
+        signal: null,
         timedOut,
         durationMs,
         memoryKb: null,
       });
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       const durationMs = Math.max(1, Math.round(Number(process.hrtime.bigint() - start) / 1e6));
-      if (stdoutTruncated) stdout += '\n... [output truncated at 64 KB]';
-      if (stderrTruncated) stderr += '\n... [stderr truncated at 64 KB]';
+      if (stdoutTruncated) stdout += '\n... [output truncated at 256 KB]';
+      if (stderrTruncated) stderr += '\n... [stderr truncated at 256 KB]';
       if (timedOut) {
-        stderr = (stderr ? stderr + '\n' : '') + `Execution terminated: exceeded ${options.timeoutMs / 1000}s time limit (possible infinite loop).`;
+        stderr =
+          (stderr ? stderr + '\n' : '') +
+          `Execution terminated: exceeded ${options.timeoutMs / 1000}s time limit (possible infinite loop).`;
+      } else if (signal) {
+        const sigNote = describeSignal(signal);
+        if (sigNote) stderr = (stderr ? stderr + '\n' : '') + sigNote;
       }
       resolve({
         stdout,
         stderr,
         exitCode: code,
+        signal,
         timedOut,
         durationMs,
         memoryKb: null,
@@ -167,11 +248,14 @@ export function parseDiagnostics(language: SupportedLanguage, stderr: string): C
     } else if (language === 'python') {
       const m = raw.match(/File ".*main\.py", line (\d+)/);
       if (m) {
+        const errLine =
+          [...lines].reverse().find((l) => l.trim().length > 0 && !l.trim().startsWith('^'))?.trim() ||
+          'Python error';
         diagnostics.push({
           line: Number(m[1]),
           column: null,
           severity: 'error',
-          message: lines[lines.length - 1]?.trim() || 'Python error',
+          message: errLine,
         });
       }
     } else if (language === 'javascript') {
@@ -185,7 +269,7 @@ export function parseDiagnostics(language: SupportedLanguage, stderr: string): C
         });
       }
     } else if (language === 'java') {
-      const m = raw.match(/Main\.java:(\d+):\s*(error|warning):\s*(.+)/);
+      const m = raw.match(/[A-Za-z_][A-Za-z0-9_]*\.java:(\d+):\s*(error|warning):\s*(.+)/);
       if (m) {
         diagnostics.push({
           line: Number(m[1]),
@@ -218,6 +302,151 @@ function createSandboxDir(): string {
   return fullPath;
 }
 
+/**
+ * Extracts a safe Java class name for compilation so user code declaring
+ * `public class Solution` or any valid identifier compiles cleanly.
+ */
+function extractJavaClassName(code: string): string {
+  const pubMatch = code.match(/\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  if (pubMatch && /^[A-Za-z_][A-Za-z0-9_]*$/.test(pubMatch[1])) {
+    return pubMatch[1];
+  }
+  const anyClassMatch = code.match(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  if (anyClassMatch && /^[A-Za-z_][A-Za-z0-9_]*$/.test(anyClassMatch[1])) {
+    return anyClassMatch[1];
+  }
+  return 'Main';
+}
+
+interface WandboxResult {
+  status?: string;
+  signal?: string | null;
+  compiler_output?: string;
+  compiler_error?: string;
+  program_output?: string;
+  program_error?: string;
+}
+
+/**
+ * Runs real OpenJDK compilation & execution via Wandbox's isolated sandbox
+ * when OpenJDK is not locally installed in the container.
+ */
+async function executeJavaViaSandbox(
+  code: string,
+  stdin: string,
+  compileOnly: boolean
+): Promise<ExecutionResult> {
+  const started = Date.now();
+  // Wandbox saves Java source as prog.java, so remove `public ` before top-level class declarations
+  const preparedCode = code.replace(/\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g, '$1');
+
+  let lastError = 'Java sandbox compiler is temporarily unreachable.';
+  for (const compiler of WANDBOX_JAVA_COMPILERS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(WANDBOX_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'CodeLoop-Compiler/1.0',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          compiler,
+          code: preparedCode,
+          stdin: compileOnly ? '' : stdin,
+        }),
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        lastError = `Java sandbox returned HTTP ${res.status}`;
+        continue;
+      }
+
+      const data = (await res.json()) as WandboxResult;
+      const elapsed = Math.max(1, Date.now() - started);
+      const compilerErr = (data.compiler_error || '').trim();
+      const programOut = (data.program_output || '').slice(0, MAX_OUTPUT_BYTES);
+      const programErr = (data.program_error || '').trim().slice(0, MAX_OUTPUT_BYTES);
+      const exitCode = data.status !== undefined && data.status !== null ? Number(data.status) : 0;
+
+      const hasCompileFailure =
+        compilerErr.length > 0 &&
+        (/\berror:/i.test(compilerErr) || (exitCode !== 0 && !programOut && !programErr));
+
+      if (hasCompileFailure) {
+        return {
+          success: false,
+          stage: 'compile',
+          stdout: data.compiler_output || '',
+          stderr: compilerErr,
+          exitCode: exitCode || 1,
+          timedOut: false,
+          executionTimeMs: 0,
+          compileTimeMs: elapsed,
+          memoryKb: null,
+          diagnostics: parseDiagnostics('java', compilerErr),
+          runtimeVersion: `OpenJDK (${compiler})`,
+        };
+      }
+
+      if (compileOnly) {
+        return {
+          success: true,
+          stage: 'compile',
+          stdout: 'Java compilation succeeded with zero errors.',
+          stderr: compilerErr,
+          exitCode: 0,
+          timedOut: false,
+          executionTimeMs: 0,
+          compileTimeMs: elapsed,
+          memoryKb: null,
+          diagnostics: parseDiagnostics('java', compilerErr),
+          runtimeVersion: `OpenJDK (${compiler})`,
+        };
+      }
+
+      const combinedErr = [programErr, data.signal ? `Terminated by signal: ${data.signal}` : '']
+        .filter(Boolean)
+        .join('\n');
+
+      return {
+        success: exitCode === 0 && !data.signal,
+        stage: 'runtime',
+        stdout: programOut,
+        stderr: combinedErr || compilerErr,
+        exitCode: Number.isNaN(exitCode) ? 0 : exitCode,
+        timedOut: false,
+        executionTimeMs: elapsed,
+        compileTimeMs: 0,
+        memoryKb: null,
+        diagnostics: parseDiagnostics('java', combinedErr || compilerErr),
+        runtimeVersion: `OpenJDK (${compiler})`,
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return {
+    success: false,
+    stage: 'unavailable',
+    stdout: '',
+    stderr: `OpenJDK is not installed locally and sandbox fallback failed (${lastError}).`,
+    exitCode: null,
+    timedOut: false,
+    executionTimeMs: 0,
+    compileTimeMs: 0,
+    memoryKb: null,
+    diagnostics: [],
+    runtimeVersion: runtimeCapabilities.java.version,
+  };
+}
+
 export async function executeCode(params: {
   language: SupportedLanguage;
   code: string;
@@ -230,10 +459,10 @@ export async function executeCode(params: {
     throw new Error(`Unsupported language: ${language}`);
   }
   if (typeof code !== 'string' || Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) {
-    throw new Error('Code exceeds maximum allowed size (50 KB).');
+    throw new Error('Code exceeds maximum allowed size (256 KB).');
   }
   if (typeof stdin !== 'string' || Buffer.byteLength(stdin, 'utf8') > MAX_STDIN_BYTES) {
-    throw new Error('Standard input exceeds maximum allowed size (16 KB).');
+    throw new Error('Standard input exceeds maximum allowed size (512 KB).');
   }
 
   // Instant language-mismatch guard before invoking compiler/runtime
@@ -262,16 +491,18 @@ export async function executeCode(params: {
     };
   }
 
+  // Real Java execution via OpenJDK sandbox when local javac is not installed
+  if (language === 'java' && !localJavaProbe.available) {
+    return executeJavaViaSandbox(code, stdin, compileOnly);
+  }
+
   const cap = runtimeCapabilities[language];
   if (!cap.available) {
     return {
       success: false,
       stage: 'unavailable',
       stdout: '',
-      stderr:
-        language === 'java'
-          ? 'OpenJDK (javac/java) is not installed in this preview container. Use C, C++, Python, or JavaScript for live compilation here, or deploy with the included Docker configuration (which installs OpenJDK 17) to run Java.'
-          : `${language} runtime is not available on this server.`,
+      stderr: `${language} runtime is not available on this server.`,
       exitCode: null,
       timedOut: false,
       executionTimeMs: 0,
@@ -290,12 +521,12 @@ export async function executeCode(params: {
       const binaryFile = path.join(sandboxDir, 'program');
       fs.writeFileSync(sourceFile, code, 'utf8');
 
-      // Use -O0 for fast interactive compilation instead of heavy -O2 passes
+      // -O1 compiles quickly while making complex algorithms (DP, graphs, sorting) run fast
       const compilerCmd = language === 'c' ? 'gcc' : 'g++';
       const compilerArgs =
         language === 'c'
-          ? ['-O0', '-Wall', sourceFile, '-o', binaryFile, '-lm']
-          : ['-std=c++17', '-O0', '-Wall', sourceFile, '-o', binaryFile];
+          ? ['-std=c17', '-O1', '-Wall', sourceFile, '-o', binaryFile, '-lm']
+          : ['-std=c++17', '-O1', '-Wall', sourceFile, '-o', binaryFile];
 
       const compileRes = await runIsolatedProcess(compilerCmd, compilerArgs, {
         cwd: sandboxDir,
@@ -341,10 +572,11 @@ export async function executeCode(params: {
         cwd: sandboxDir,
         stdin,
         timeoutMs: RUN_TIMEOUT_MS,
+        limits: { applyRunLimits: true, applyAddressSpaceLimit: true },
       });
 
       return {
-        success: runRes.exitCode === 0 && !runRes.timedOut,
+        success: runRes.exitCode === 0 && !runRes.timedOut && !runRes.signal,
         stage: 'runtime',
         stdout: runRes.stdout,
         stderr: runRes.stderr.replaceAll(sandboxDir + '/', ''),
@@ -398,17 +630,17 @@ export async function executeCode(params: {
         };
       }
 
-      // Single-process execution (python3 reports syntax errors directly with line numbers)
       const runRes = await runIsolatedProcess('python3', ['-I', sourceFile], {
         cwd: sandboxDir,
         stdin,
         timeoutMs: RUN_TIMEOUT_MS,
+        limits: { applyRunLimits: true, applyAddressSpaceLimit: true },
       });
       const cleanRunStderr = runRes.stderr.replaceAll(sandboxDir + '/', '');
       const isSyntaxErr = /SyntaxError:|IndentationError:|TabError:/.test(cleanRunStderr);
 
       return {
-        success: runRes.exitCode === 0 && !runRes.timedOut,
+        success: runRes.exitCode === 0 && !runRes.timedOut && !runRes.signal,
         stage: isSyntaxErr ? 'compile' : 'runtime',
         stdout: runRes.stdout,
         stderr: cleanRunStderr,
@@ -462,17 +694,21 @@ export async function executeCode(params: {
         };
       }
 
-      // Single-process execution (node reports syntax errors directly with line numbers)
-      const runRes = await runIsolatedProcess('node', ['--disallow-code-generation-from-strings', sourceFile], {
-        cwd: sandboxDir,
-        stdin,
-        timeoutMs: RUN_TIMEOUT_MS,
-      });
+      const runRes = await runIsolatedProcess(
+        'node',
+        ['--max-old-space-size=256', '--disallow-code-generation-from-strings', sourceFile],
+        {
+          cwd: sandboxDir,
+          stdin,
+          timeoutMs: RUN_TIMEOUT_MS,
+          limits: { applyRunLimits: true, applyAddressSpaceLimit: false },
+        }
+      );
       const cleanRunStderr = runRes.stderr.replaceAll(sandboxDir + '/', '');
       const isSyntaxErr = /SyntaxError:/.test(cleanRunStderr);
 
       return {
-        success: runRes.exitCode === 0 && !runRes.timedOut,
+        success: runRes.exitCode === 0 && !runRes.timedOut && !runRes.signal,
         stage: isSyntaxErr ? 'compile' : 'runtime',
         stdout: runRes.stdout,
         stderr: cleanRunStderr,
@@ -486,8 +722,12 @@ export async function executeCode(params: {
       };
     }
 
-    // Java (when OpenJDK is installed on host)
-    const sourceFile = path.join(sandboxDir, 'Main.java');
+    // Local OpenJDK (when javac/java is installed on host)
+    const javaClassName = extractJavaClassName(code);
+    const sourceFile = path.resolve(sandboxDir, `${javaClassName}.java`);
+    if (!sourceFile.startsWith(sandboxDir + path.sep)) {
+      throw new Error('Invalid Java class name.');
+    }
     fs.writeFileSync(sourceFile, code, 'utf8');
 
     const compileRes = await runIsolatedProcess('javac', [sourceFile], {
@@ -529,13 +769,14 @@ export async function executeCode(params: {
       };
     }
 
-    const runRes = await runIsolatedProcess('java', ['-Xmx128m', '-cp', sandboxDir, 'Main'], {
+    const runRes = await runIsolatedProcess('java', ['-Xmx256m', '-cp', sandboxDir, javaClassName], {
       cwd: sandboxDir,
       stdin,
       timeoutMs: RUN_TIMEOUT_MS,
+      limits: { applyRunLimits: true, applyAddressSpaceLimit: false },
     });
     return {
-      success: runRes.exitCode === 0 && !runRes.timedOut,
+      success: runRes.exitCode === 0 && !runRes.timedOut && !runRes.signal,
       stage: 'runtime',
       stdout: runRes.stdout,
       stderr: runRes.stderr.replaceAll(sandboxDir + '/', ''),
@@ -598,13 +839,35 @@ export async function runTestSuite(
     return failAll(`${mismatch.message} Switch to ${mismatch.detectedLabel} and try again.`);
   }
 
+  // Handle Java via sandbox fallback when local javac is unavailable
+  if (language === 'java' && !localJavaProbe.available) {
+    const results: TestRunResult[] = [];
+    for (const tc of limitedCases) {
+      const run = await executeJavaViaSandbox(code, tc.input, false);
+      if (run.stage === 'compile' && !run.success) {
+        return failAll(run.stderr || 'Java compilation failed.');
+      }
+      if (run.stage === 'unavailable') {
+        return failAll(run.stderr || 'Java runtime unavailable.');
+      }
+      const actualNorm = normalizeOutput(run.stdout);
+      const expectedNorm = normalizeOutput(tc.expectedOutput);
+      const passed = run.success && !run.timedOut && actualNorm === expectedNorm;
+      results.push({
+        ...tc,
+        actualOutput: run.stdout.trim(),
+        stderr: run.stderr.trim(),
+        passed,
+        executionTimeMs: run.executionTimeMs,
+        timedOut: run.timedOut,
+      });
+    }
+    return { compiled: true, compileError: '', results };
+  }
+
   const cap = runtimeCapabilities[language];
   if (!cap.available) {
-    return failAll(
-      language === 'java'
-        ? 'OpenJDK (javac/java) is not installed in this preview container.'
-        : `${language} runtime is not available on this server.`
-    );
+    return failAll(`${language} runtime is not available on this server.`);
   }
 
   const sandboxDir = createSandboxDir();
@@ -612,6 +875,7 @@ export async function runTestSuite(
   try {
     let runCmd = '';
     let runArgs: string[] = [];
+    let applyAddressSpaceLimit = true;
 
     if (language === 'c' || language === 'cpp') {
       const sourceFile = path.join(sandboxDir, language === 'c' ? 'main.c' : 'main.cpp');
@@ -620,8 +884,8 @@ export async function runTestSuite(
       const compilerCmd = language === 'c' ? 'gcc' : 'g++';
       const compilerArgs =
         language === 'c'
-          ? ['-O0', '-Wall', sourceFile, '-o', binaryFile, '-lm']
-          : ['-std=c++17', '-O0', '-Wall', sourceFile, '-o', binaryFile];
+          ? ['-std=c17', '-O1', '-Wall', sourceFile, '-o', binaryFile, '-lm']
+          : ['-std=c++17', '-O1', '-Wall', sourceFile, '-o', binaryFile];
       const compileRes = await runIsolatedProcess(compilerCmd, compilerArgs, {
         cwd: sandboxDir,
         timeoutMs: COMPILE_TIMEOUT_MS,
@@ -654,9 +918,14 @@ export async function runTestSuite(
         return failAll(checkRes.stderr.replaceAll(sandboxDir + '/', '') || 'JavaScript syntax error.');
       }
       runCmd = 'node';
-      runArgs = ['--disallow-code-generation-from-strings', sourceFile];
+      runArgs = ['--max-old-space-size=256', '--disallow-code-generation-from-strings', sourceFile];
+      applyAddressSpaceLimit = false;
     } else {
-      const sourceFile = path.join(sandboxDir, 'Main.java');
+      const javaClassName = extractJavaClassName(code);
+      const sourceFile = path.resolve(sandboxDir, `${javaClassName}.java`);
+      if (!sourceFile.startsWith(sandboxDir + path.sep)) {
+        return failAll('Invalid Java class name.');
+      }
       fs.writeFileSync(sourceFile, code, 'utf8');
       const compileRes = await runIsolatedProcess('javac', [sourceFile], {
         cwd: sandboxDir,
@@ -666,7 +935,8 @@ export async function runTestSuite(
         return failAll(compileRes.stderr.replaceAll(sandboxDir + '/', '') || 'Java compilation failed.');
       }
       runCmd = 'java';
-      runArgs = ['-Xmx128m', '-cp', sandboxDir, 'Main'];
+      runArgs = ['-Xmx256m', '-cp', sandboxDir, javaClassName];
+      applyAddressSpaceLimit = false;
     }
 
     const results = await Promise.all(
@@ -675,10 +945,12 @@ export async function runTestSuite(
           cwd: sandboxDir,
           stdin: tc.input,
           timeoutMs: RUN_TIMEOUT_MS,
+          limits: { applyRunLimits: true, applyAddressSpaceLimit },
         });
         const actualNorm = normalizeOutput(runRes.stdout);
         const expectedNorm = normalizeOutput(tc.expectedOutput);
-        const passed = runRes.exitCode === 0 && !runRes.timedOut && actualNorm === expectedNorm;
+        const passed =
+          runRes.exitCode === 0 && !runRes.timedOut && !runRes.signal && actualNorm === expectedNorm;
         return {
           ...tc,
           actualOutput: runRes.stdout.trim(),

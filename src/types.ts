@@ -136,6 +136,22 @@ export interface ProgramVersion {
   createdAt: string;
 }
 
+export interface ExecutionHistoryRecord {
+  id: number;
+  programId: number | null;
+  language: SupportedLanguage;
+  status: 'passed' | 'failed';
+  stage: 'compile' | 'runtime' | 'unavailable' | 'mismatch';
+  code: string;
+  stdin: string;
+  stdout: string;
+  stderr: string;
+  errorCount: number;
+  score: number | null;
+  executionTimeMs: number;
+  createdAt: string;
+}
+
 export interface DashboardStats {
   totalPrograms: number;
   successfulCompilations: number;

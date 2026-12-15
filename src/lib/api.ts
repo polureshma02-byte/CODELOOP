@@ -6,6 +6,7 @@ import type {
   DebugResult,
   DifficultyLevel,
   EvaluationResult,
+  ExecutionHistoryRecord,
   ExecutionResult,
   ExplanationResult,
   OptimizationResult,
@@ -378,6 +379,29 @@ export const api = {
     callWithFallback(
       () => apiRequest<{ versions: ProgramVersion[] }>(`/api/programs/${id}/versions`),
       () => staticEngine.getProgramVersions(id)
+    ),
+
+  getExecutions: (params?: { language?: string }) =>
+    callWithFallback(
+      () => {
+        const qs = new URLSearchParams();
+        if (params?.language) qs.set('language', params.language);
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        return apiRequest<{ executions: ExecutionHistoryRecord[] }>(`/api/executions${suffix}`);
+      },
+      () => staticEngine.getExecutions(params)
+    ),
+
+  deleteExecution: (id: number) =>
+    callWithFallback(
+      () => apiRequest<{ deleted: boolean }>(`/api/executions/${id}`, { method: 'DELETE' }),
+      () => staticEngine.deleteExecution(id)
+    ),
+
+  clearExecutions: () =>
+    callWithFallback(
+      () => apiRequest<{ cleared: boolean }>('/api/executions', { method: 'DELETE' }),
+      () => staticEngine.clearExecutions()
     ),
 
   runCode: (body: {

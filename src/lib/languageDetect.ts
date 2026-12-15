@@ -24,8 +24,12 @@ export function detectLanguageMismatch(
   selected: SupportedLanguage,
   rawCode: string
 ): LanguageMismatchInfo | null {
-  const code = rawCode.trim();
-  if (code.length < 4) return null;
+  const trimmed = rawCode.trim();
+  if (trimmed.length < 4) return null;
+  // Strip string literal contents so programs printing code-like text never trigger false mismatches
+  const code = trimmed
+    .replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, '""')
+    .replace(/"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/g, '""');
 
   const scores: Record<SupportedLanguage, number> = {
     python: 0,

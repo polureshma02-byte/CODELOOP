@@ -130,6 +130,25 @@ if (!userColumns.has('demo_runs_used')) {
   db.exec('ALTER TABLE users ADD COLUMN demo_runs_used INTEGER NOT NULL DEFAULT 0');
 }
 
+const executionColumns = new Set(
+  (db.prepare('PRAGMA table_info(executions)').all() as { name: string }[]).map((c) => c.name)
+);
+if (!executionColumns.has('stage')) {
+  db.exec("ALTER TABLE executions ADD COLUMN stage TEXT NOT NULL DEFAULT 'runtime'");
+}
+if (!executionColumns.has('code')) {
+  db.exec("ALTER TABLE executions ADD COLUMN code TEXT NOT NULL DEFAULT ''");
+}
+if (!executionColumns.has('stdin')) {
+  db.exec("ALTER TABLE executions ADD COLUMN stdin TEXT NOT NULL DEFAULT ''");
+}
+if (!executionColumns.has('stdout')) {
+  db.exec("ALTER TABLE executions ADD COLUMN stdout TEXT NOT NULL DEFAULT ''");
+}
+if (!executionColumns.has('stderr')) {
+  db.exec("ALTER TABLE executions ADD COLUMN stderr TEXT NOT NULL DEFAULT ''");
+}
+
 export function recordLoginEvent(params: {
   userId: number;
   eventType: 'register' | 'login' | 'demo';

@@ -646,9 +646,9 @@ async function runCompiledLanguageViaWandbox(
 ): Promise<ExecutionResult> {
   const started = performance.now();
   const compilerMap: Record<'c' | 'cpp' | 'java', { compiler: string; options: string; label: string }> = {
-    c: { compiler: 'gcc-head-c', options: 'c17,warning', label: 'GCC C (Cloud Sandbox)' },
-    cpp: { compiler: 'gcc-head', options: 'c++17,warning', label: 'G++ C++17 (Cloud Sandbox)' },
-    java: { compiler: 'openjdk-head', options: '', label: 'OpenJDK Java (Cloud Sandbox)' },
+    c: { compiler: 'gcc-13.2.0-c', options: 'c17,warning', label: 'GCC C17 (Cloud Sandbox)' },
+    cpp: { compiler: 'gcc-13.2.0', options: 'c++17,warning', label: 'G++ C++17 (Cloud Sandbox)' },
+    java: { compiler: 'openjdk-jdk-22+36', options: '', label: 'OpenJDK 22 (Cloud Sandbox)' },
   };
 
   const cfg = compilerMap[language];

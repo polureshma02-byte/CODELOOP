@@ -27,7 +27,6 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
-  Terminal,
   Trash2,
   Wrench,
   X,
@@ -82,24 +81,6 @@ const AI_MODES: { id: AiSubTab; label: string; icon: typeof Sparkles }[] = [
   { id: 'chat', label: 'Chat', icon: Bot },
 ];
 
-function codeExpectsStdin(language: SupportedLanguage, code: string): boolean {
-  if (!code.trim()) return false;
-  switch (language) {
-    case 'python':
-      return /\binput\s*\(|sys\.stdin/.test(code);
-    case 'c':
-      return /\b(scanf|fscanf|fgets|gets|getchar|getline)\s*\(/.test(code);
-    case 'cpp':
-      return /\bcin\s*>>|\bgetline\s*\(|\bscanf\s*\(/.test(code);
-    case 'java':
-      return /\bScanner\s*\(|\bBufferedReader\b|System\.in/.test(code);
-    case 'javascript':
-      return /readFileSync\s*\(\s*0|process\.stdin|readline/.test(code);
-    default:
-      return false;
-  }
-}
-
 export function UnifiedWorkspaceView({
   tabs,
   activeTabId,
@@ -117,16 +98,12 @@ export function UnifiedWorkspaceView({
     () => detectLanguageMismatch(activeTab.language, activeTab.code),
     [activeTab.language, activeTab.code]
   );
-  const expectsInput = useMemo(
-    () => codeExpectsStdin(activeTab.language, activeTab.code),
-    [activeTab.language, activeTab.code]
-  );
 
   const [rightTab, setRightTab] = useState<RightTab>('output');
   const [aiTab, setAiTab] = useState<AiSubTab>('explain');
   const [panelMode, setPanelMode] = useState<PanelMode>('split');
-  const [showStdin, setShowStdin] = useState(false);
-  const outputStdinRef = useRef<HTMLTextAreaElement>(null);
+  const [showStdin, setShowStdin] = useState(true);
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
 
   // Run / Compile / Save state
   const [running, setRunning] = useState(false);
@@ -214,7 +191,8 @@ export function UnifiedWorkspaceView({
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages, chatSending]);
 
-  const handleEditorMount: OnMount = (_editor, monaco) => {
+  const handleEditorMount: OnMount = (editor, monaco) => {
+    editorRef.current = editor;
     monaco.editor.defineTheme('codeloop-dark', {
       base: 'vs-dark',
       inherit: true,
@@ -244,34 +222,40 @@ export function UnifiedWorkspaceView({
 
   const handleLanguageChange = (newLang: SupportedLanguage) => {
     const meta = getLanguageMeta(newLang);
+    const currentCode = editorRef.current?.getValue() ?? activeTab.code;
     const matchesExistingStarter =
-      activeTab.code.trim().length > 0 &&
-      LANGUAGES.some((l) => l.starterCode.trim() === activeTab.code.trim());
+      currentCode.trim().length > 0 &&
+      LANGUAGES.some((l) => l.starterCode.trim() === currentCode.trim());
     onUpdateTab(activeTab.id, {
       language: newLang,
-      code: matchesExistingStarter ? meta.starterCode : activeTab.code,
+      code: matchesExistingStarter ? meta.starterCode : currentCode,
       stdin: matchesExistingStarter ? meta.starterStdin : activeTab.stdin,
       dirty: true,
     });
   };
 
   const handleRun = async (compileOnly = false, overrideLanguage?: SupportedLanguage) => {
-    if (!activeTab.code.trim()) {
+    const currentCode = editorRef.current?.getValue() ?? activeTab.code;
+    if (!currentCode.trim()) {
       notify('error', 'Write or paste code before running.');
       return;
+    }
+    if (currentCode !== activeTab.code) {
+      onUpdateTab(activeTab.id, { code: currentCode, dirty: true });
     }
     const targetLang = overrideLanguage ?? activeTab.language;
     setRightTab('output');
     if (panelMode === 'editor-full') {
       setPanelMode('split');
     }
+    setExecResult(null);
     if (compileOnly) setCompiling(true);
     else setRunning(true);
 
     try {
       const res = await api.runCode({
         language: targetLang,
-        code: activeTab.code,
+        code: currentCode,
         stdin: activeTab.stdin,
         compileOnly,
         programId: activeTab.programId,
@@ -284,15 +268,7 @@ export function UnifiedWorkspaceView({
       } else if (res.success) {
         notify('success', compileOnly ? 'Compilation succeeded.' : `Executed in ${res.executionTimeMs}ms.`);
       } else {
-        const needsInput =
-          !activeTab.stdin.trim() &&
-          (codeExpectsStdin(targetLang, activeTab.code) || /EOFError|NoSuchElementException/i.test(res.stderr));
-        if (needsInput) {
-          notify('info', 'Your program needs input. Enter values in the Output Input box and click Run.');
-          setTimeout(() => outputStdinRef.current?.focus(), 60);
-        } else {
-          notify('error', res.timedOut ? 'Execution timed out.' : 'Compilation or runtime error detected.');
-        }
+        notify('error', res.timedOut ? 'Execution timed out.' : 'Compilation or runtime error detected.');
       }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Execution failed.');
@@ -314,7 +290,10 @@ export function UnifiedWorkspaceView({
     }
   };
 
+  const getLiveCode = () => editorRef.current?.getValue() ?? activeTab.code;
+
   const handleSave = async () => {
+    const liveCode = getLiveCode();
     setSaving(true);
     try {
       const status = execResult ? (execResult.success ? 'passed' : 'failed') : 'untested';
@@ -323,25 +302,25 @@ export function UnifiedWorkspaceView({
         const res = await api.updateProgram(activeTab.programId, {
           title: activeTab.title,
           language: activeTab.language,
-          code: activeTab.code,
+          code: liveCode,
           stdin: activeTab.stdin,
           lastCompileStatus: status,
           lastOutput: output,
           note: 'Saved from Workspace',
         });
-        onUpdateTab(activeTab.id, { programId: res.program.id, dirty: false });
+        onUpdateTab(activeTab.id, { programId: res.program.id, code: liveCode, dirty: false });
         notify('success', `Saved new version of "${res.program.title}".`);
       } else {
         const res = await api.createProgram({
           title: activeTab.title || 'Untitled Program',
           language: activeTab.language,
-          code: activeTab.code,
+          code: liveCode,
           stdin: activeTab.stdin,
           lastCompileStatus: status,
           lastOutput: output,
           note: 'Created in Workspace',
         });
-        onUpdateTab(activeTab.id, { programId: res.program.id, dirty: false });
+        onUpdateTab(activeTab.id, { programId: res.program.id, code: liveCode, dirty: false });
         notify('success', `Saved "${res.program.title}" to Code History.`);
       }
     } catch (err) {
@@ -352,7 +331,7 @@ export function UnifiedWorkspaceView({
   };
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(activeTab.code);
+    await navigator.clipboard.writeText(getLiveCode());
     setCopied(true);
     notify('success', 'Code copied to clipboard.');
     setTimeout(() => setCopied(false), 1500);
@@ -360,16 +339,17 @@ export function UnifiedWorkspaceView({
 
   const handleDownload = () => {
     const safe = (activeTab.title || 'main').toLowerCase().replace(/[^a-z0-9-_]+/g, '_');
-    downloadTextFile(`${safe}.${langMeta.extension}`, activeTab.code);
+    downloadTextFile(`${safe}.${langMeta.extension}`, getLiveCode());
   };
 
   const handleDebug = async () => {
-    if (!activeTab.code.trim()) return notify('error', 'Add some code to debug.');
+    const liveCode = getLiveCode();
+    if (!liveCode.trim()) return notify('error', 'Add some code to debug.');
     setDebugLoading(true);
     setShowFixExplanation(false);
     try {
       const data = await api.debugCode({
-        code: activeTab.code,
+        code: liveCode,
         language: activeTab.language,
         stdin: activeTab.stdin,
         programId: activeTab.programId,
@@ -384,11 +364,12 @@ export function UnifiedWorkspaceView({
   };
 
   const handleExplain = async () => {
-    if (!activeTab.code.trim()) return notify('error', 'Add code to explain.');
+    const liveCode = getLiveCode();
+    if (!liveCode.trim()) return notify('error', 'Add code to explain.');
     setExplainLoading(true);
     try {
       const data = await api.explainCode({
-        code: activeTab.code,
+        code: liveCode,
         language: activeTab.language,
         beginnerFriendly: beginnerMode,
         focusMode,
@@ -403,11 +384,12 @@ export function UnifiedWorkspaceView({
   };
 
   const handleEvaluate = async () => {
-    if (!activeTab.code.trim()) return notify('error', 'Add code to evaluate.');
+    const liveCode = getLiveCode();
+    if (!liveCode.trim()) return notify('error', 'Add code to evaluate.');
     setEvalLoading(true);
     try {
       const data = await api.evaluateCode({
-        code: activeTab.code,
+        code: liveCode,
         language: activeTab.language,
         problemStatement: evalPrompt.trim() || undefined,
         programId: activeTab.programId,
@@ -422,11 +404,12 @@ export function UnifiedWorkspaceView({
   };
 
   const handleGenerateTests = async () => {
-    if (!activeTab.code.trim()) return notify('error', 'Add code first.');
+    const liveCode = getLiveCode();
+    if (!liveCode.trim()) return notify('error', 'Add code first.');
     setTestsGenLoading(true);
     setTestRunResults(null);
     try {
-      const data = await api.generateTestCases({ code: activeTab.code, language: activeTab.language });
+      const data = await api.generateTestCases({ code: liveCode, language: activeTab.language });
       setTestCases(data.testCases);
       notify('success', `Generated ${data.testCases.length} test cases.`);
     } catch (err) {
@@ -437,10 +420,11 @@ export function UnifiedWorkspaceView({
   };
 
   const handleRunTests = async () => {
+    const liveCode = getLiveCode();
     if (testCases.length === 0) return notify('error', 'Generate or add a test case first.');
     setTestsRunLoading(true);
     try {
-      const data = await api.runTests({ language: activeTab.language, code: activeTab.code, testCases });
+      const data = await api.runTests({ language: activeTab.language, code: liveCode, testCases });
       setTestRunResults(data.results);
       notify(data.failedCount === 0 ? 'success' : 'info', `${data.passedCount}/${data.results.length} tests passed.`);
     } catch (err) {
@@ -451,10 +435,11 @@ export function UnifiedWorkspaceView({
   };
 
   const handleOptimize = async () => {
-    if (!activeTab.code.trim()) return notify('error', 'Add code to optimize.');
+    const liveCode = getLiveCode();
+    if (!liveCode.trim()) return notify('error', 'Add code to optimize.');
     setOptLoading(true);
     try {
-      const data = await api.optimizeCode({ code: activeTab.code, language: activeTab.language });
+      const data = await api.optimizeCode({ code: liveCode, language: activeTab.language });
       setOptResult(data);
       notify('success', 'Optimization ready.');
     } catch (err) {
@@ -465,10 +450,11 @@ export function UnifiedWorkspaceView({
   };
 
   const handleComplexity = async () => {
-    if (!activeTab.code.trim()) return notify('error', 'Add code to analyze.');
+    const liveCode = getLiveCode();
+    if (!liveCode.trim()) return notify('error', 'Add code to analyze.');
     setCompLoading(true);
     try {
-      const data = await api.analyzeComplexity({ code: activeTab.code, language: activeTab.language });
+      const data = await api.analyzeComplexity({ code: liveCode, language: activeTab.language });
       setCompResult(data);
       notify('success', 'Complexity analysis complete.');
     } catch (err) {
@@ -519,7 +505,7 @@ export function UnifiedWorkspaceView({
     try {
       const res = await api.sendChatMessage({
         message: trimmed,
-        contextCode: activeTab.code,
+        contextCode: getLiveCode(),
         contextLanguage: activeTab.language,
       });
       setChatMessages((prev) => [
@@ -729,26 +715,46 @@ export function UnifiedWorkspaceView({
           />
         </div>
 
-        {/* Collapsible Custom Input (stdin) Drawer */}
+        {/* Dedicated Custom Input (stdin) Box */}
         <div className="border-t border-slate-200/80 dark:border-zinc-800/90 bg-slate-50/70 dark:bg-[#0D0E12]">
-          <button
-            type="button"
-            onClick={() => setShowStdin((v) => !v)}
-            className="w-full px-4 py-2 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors"
-          >
-            <span>
-              Custom Input (stdin){activeTab.stdin.trim() ? ' · Configured' : ''}
-            </span>
-            {showStdin ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
-          </button>
+          <div className="px-4 py-2 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowStdin((v) => !v)}
+              className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors"
+            >
+              <span>
+                Custom Input (stdin)
+                {activeTab.stdin.length > 0
+                  ? ` · ${activeTab.stdin.split('\n').length} line${activeTab.stdin.split('\n').length === 1 ? '' : 's'}`
+                  : ''}
+              </span>
+              {showStdin ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+            </button>
+            {activeTab.stdin.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onUpdateTab(activeTab.id, { stdin: '' })}
+                className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+              >
+                Clear
+              </button>
+            )}
+          </div>
           {showStdin && (
             <div className="px-4 pb-3">
               <textarea
                 rows={3}
                 value={activeTab.stdin}
                 onChange={(e) => onUpdateTab(activeTab.id, { stdin: e.target.value })}
-                placeholder="Enter standard input lines passed to your program when running..."
-                className="w-full p-2.5 rounded-xl bg-white dark:bg-[#08090C] border border-slate-200 dark:border-zinc-800 font-mono text-xs text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleRun(false);
+                  }
+                }}
+                placeholder="Enter single-line, multi-line, spaced, or array stdin input here (Ctrl+Enter to run)..."
+                className="w-full p-2.5 rounded-xl bg-white dark:bg-[#08090C] border border-slate-200 dark:border-zinc-800 font-mono text-xs text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
               />
             </div>
           )}
@@ -942,67 +948,6 @@ export function UnifiedWorkspaceView({
                   )}
                 </>
               )}
-            </div>
-
-            {/* Always-Visible Program Input (stdin) Console inside Output Pane */}
-            <div
-              className={`border-t p-3.5 space-y-2 transition-colors ${
-                expectsInput && !activeTab.stdin.trim()
-                  ? 'border-amber-300 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/25'
-                  : 'border-slate-200/80 dark:border-zinc-800/90 bg-slate-50/80 dark:bg-[#0D0E12]'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label
-                  htmlFor="output-stdin-input"
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-zinc-200"
-                >
-                  <Terminal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  Program Input (stdin)
-                  {expectsInput && !activeTab.stdin.trim() && (
-                    <span className="font-normal text-amber-700 dark:text-amber-300">
-                      · Your code asks for input — enter values below
-                    </span>
-                  )}
-                </label>
-
-                <div className="flex items-center gap-2">
-                  {activeTab.stdin && (
-                    <button
-                      type="button"
-                      onClick={() => onUpdateTab(activeTab.id, { stdin: '' })}
-                      className="text-[11px] text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white"
-                    >
-                      Clear
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleRun(false)}
-                    disabled={running || compiling}
-                    className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-60"
-                  >
-                    {running ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3 fill-current" />}
-                    Run with Input
-                  </button>
-                </div>
-              </div>
-
-              <textarea
-                id="output-stdin-input"
-                ref={outputStdinRef}
-                rows={2}
-                value={activeTab.stdin}
-                onChange={(e) => onUpdateTab(activeTab.id, { stdin: e.target.value })}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleRun(false);
-                  }
-                }}
-                placeholder="Type input values for input() / scanf() / cin / Scanner here (one per line), then press Run with Input or Ctrl+Enter..."
-                className="w-full p-2.5 rounded-xl bg-white dark:bg-[#08090C] border border-slate-200 dark:border-zinc-800 font-mono text-xs text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
-              />
             </div>
           </div>
         )}

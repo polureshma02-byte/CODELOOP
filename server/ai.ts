@@ -13,9 +13,23 @@ import type {
   TestCaseItem,
 } from '../src/types.ts';
 
-// Ultra-fast low-latency model with minimal thinking, plus fallback to gemini-4-hydrogen
-const FAST_MODEL = 'gemini-3.1-flash-lite';
+// Active Gemini models per platform guidelines: ultra-fast gemini-3.5-flash-lite (MINIMAL) primary + gemini-4-hydrogen (LOW) fallback
+const PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_MODEL = 'gemini-4-hydrogen';
+
+const MODEL_ATTEMPTS: { model: string; thinkingLevel: ThinkingLevel }[] = [
+  { model: PRIMARY_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+  { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.LOW },
+];
+
+function isTransientAiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(429|500|502|503|504)\b|RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
@@ -79,39 +93,41 @@ async function callJsonModel<T>(params: {
   }
 
   const ai = getAiClient();
-  const attempts: { model: string; thinkingLevel: ThinkingLevel }[] = [
-    { model: FAST_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
-    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.LOW },
-  ];
-
   let lastErr: unknown;
 
-  for (const cfg of attempts) {
-    try {
-      const response = await ai.models.generateContent({
-        model: cfg.model,
-        contents: params.prompt,
-        config: {
-          systemInstruction: params.systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: params.schema,
-          thinkingConfig: {
-            thinkingLevel: cfg.thinkingLevel,
+  for (const cfg of MODEL_ATTEMPTS) {
+    for (let retry = 0; retry < 2; retry++) {
+      try {
+        const response = await ai.models.generateContent({
+          model: cfg.model,
+          contents: params.prompt,
+          config: {
+            systemInstruction: params.systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: params.schema,
+            thinkingConfig: {
+              thinkingLevel: cfg.thinkingLevel,
+            },
           },
-        },
-      });
+        });
 
-      const text = (response.text ?? '').trim();
-      if (!text) {
-        throw new Error('AI returned an empty response.');
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          throw new Error('AI returned an empty response.');
+        }
+        const parsed = JSON.parse(text) as T;
+        if (params.cacheKey) {
+          writeCache(params.cacheKey, parsed);
+        }
+        return parsed;
+      } catch (err) {
+        lastErr = err;
+        if (retry === 0 && isTransientAiError(err)) {
+          await sleep(700);
+          continue;
+        }
+        break;
       }
-      const parsed = JSON.parse(text) as T;
-      if (params.cacheKey) {
-        writeCache(params.cacheKey, parsed);
-      }
-      return parsed;
-    } catch (err) {
-      lastErr = err;
     }
   }
   throw lastErr;
@@ -661,30 +677,32 @@ export async function chatWithAiMentor(params: {
     ? `${params.message}\n\n[Active Code (${params.contextLanguage || 'code'})]:\n\`\`\`${params.contextLanguage || ''}\n${params.contextCode.slice(0, 3500)}\n\`\`\``
     : params.message;
 
-  const attempts: { model: string; thinkingLevel: ThinkingLevel }[] = [
-    { model: FAST_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
-    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.LOW },
-  ];
-
   let lastErr: unknown;
-  for (const cfg of attempts) {
-    try {
-      const response = await ai.models.generateContent({
-        model: cfg.model,
-        contents: [
-          ...formattedHistory,
-          { role: 'user', parts: [{ text: userPrompt }] },
-        ],
-        config: {
-          systemInstruction: `You are CodeLoop Mentor, a concise and practical CS tutor. Answer directly, keep explanations crisp, and wrap code in fenced blocks with language tags.`,
-          thinkingConfig: {
-            thinkingLevel: cfg.thinkingLevel,
+  for (const cfg of MODEL_ATTEMPTS) {
+    for (let retry = 0; retry < 2; retry++) {
+      try {
+        const response = await ai.models.generateContent({
+          model: cfg.model,
+          contents: [
+            ...formattedHistory,
+            { role: 'user', parts: [{ text: userPrompt }] },
+          ],
+          config: {
+            systemInstruction: `You are CodeLoop Mentor, a concise and practical CS tutor. Answer directly, keep explanations crisp, and wrap code in fenced blocks with language tags.`,
+            thinkingConfig: {
+              thinkingLevel: cfg.thinkingLevel,
+            },
           },
-        },
-      });
-      return (response.text ?? 'I could not generate a reply right now. Please try again.').trim();
-    } catch (err) {
-      lastErr = err;
+        });
+        return (response.text ?? 'I could not generate a reply right now. Please try again.').trim();
+      } catch (err) {
+        lastErr = err;
+        if (retry === 0 && isTransientAiError(err)) {
+          await sleep(700);
+          continue;
+        }
+        break;
+      }
     }
   }
   throw lastErr;

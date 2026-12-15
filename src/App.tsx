@@ -516,6 +516,14 @@ export default function App() {
             <CodeHistoryView
               theme={theme}
               onOpenProgram={handleOpenProgramRecord}
+              onOpenExecution={(ex) =>
+                openPayloadInStudio({
+                  title: `run_${ex.id}.${getLanguageMeta(ex.language).extension}`,
+                  language: ex.language,
+                  code: ex.code,
+                  stdin: ex.stdin,
+                })
+              }
               notify={notify}
             />
           </div>

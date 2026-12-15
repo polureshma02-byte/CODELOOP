@@ -10,6 +10,7 @@ import type {
   DebugResult,
   DifficultyLevel,
   EvaluationResult,
+  ExecutionHistoryRecord,
   ExecutionResult,
   ExplanationResult,
   OptimizationResult,
@@ -55,8 +56,16 @@ interface StoredSession {
 interface StoredExecution {
   id: number;
   userId: number;
+  programId?: number | null;
   language: SupportedLanguage;
   success: boolean;
+  stage?: 'compile' | 'runtime' | 'unavailable' | 'mismatch';
+  code?: string;
+  stdin?: string;
+  stdout?: string;
+  stderr?: string;
+  errorCount?: number;
+  executionTimeMs?: number;
   score: number | null;
   createdAt: string;
 }
@@ -817,6 +826,51 @@ export function createStaticEngine(
       return { versions };
     },
 
+    getExecutions: async (params?: { language?: string }): Promise<{ executions: ExecutionHistoryRecord[] }> => {
+      const db = loadDb();
+      const user = requireStaticUser(db, getAuthToken());
+      let list = db.executions.filter((e) => e.userId === user.id);
+      if (params?.language && params.language !== 'all') {
+        list = list.filter((e) => e.language === params.language);
+      }
+      const mapped: ExecutionHistoryRecord[] = [...list]
+        .sort((a, b) => b.id - a.id)
+        .slice(0, 100)
+        .map((e) => ({
+          id: e.id,
+          programId: e.programId ?? null,
+          language: e.language,
+          status: e.success ? 'passed' : 'failed',
+          stage: e.stage ?? 'runtime',
+          code: e.code ?? '',
+          stdin: e.stdin ?? '',
+          stdout: e.stdout ?? '',
+          stderr: e.stderr ?? '',
+          errorCount: e.errorCount ?? (e.success ? 0 : 1),
+          score: e.score,
+          executionTimeMs: e.executionTimeMs ?? 0,
+          createdAt: e.createdAt,
+        }));
+      return { executions: mapped };
+    },
+
+    deleteExecution: async (id: number) => {
+      const db = loadDb();
+      const user = requireStaticUser(db, getAuthToken());
+      const before = db.executions.length;
+      db.executions = db.executions.filter((e) => !(e.id === id && e.userId === user.id));
+      saveDb(db);
+      return { deleted: db.executions.length < before };
+    },
+
+    clearExecutions: async () => {
+      const db = loadDb();
+      const user = requireStaticUser(db, getAuthToken());
+      db.executions = db.executions.filter((e) => e.userId !== user.id);
+      saveDb(db);
+      return { cleared: true };
+    },
+
     runCode: async (body: {
       language: SupportedLanguage;
       code: string;
@@ -826,7 +880,9 @@ export function createStaticEngine(
     }): Promise<ExecutionResult> => {
       const db = loadDb();
       const user = requireStaticUser(db, getAuthToken());
-      enforceStaticDemoLimit(user, callbacks);
+      if (!body.compileOnly) {
+        enforceStaticDemoLimit(user, callbacks);
+      }
 
       const result = await browserExecuteCode(
         body.language,
@@ -838,8 +894,16 @@ export function createStaticEngine(
       db.executions.push({
         id: allocId(db),
         userId: user.id,
+        programId: body.programId ?? null,
         language: body.language,
         success: result.success,
+        stage: result.stage,
+        code: body.code.slice(0, 32000),
+        stdin: (body.stdin || '').slice(0, 16000),
+        stdout: result.stdout.slice(0, 16000),
+        stderr: result.stderr.slice(0, 16000),
+        errorCount: result.success ? 0 : Math.max(1, result.diagnostics.length),
+        executionTimeMs: result.executionTimeMs,
         score: null,
         createdAt: new Date().toISOString(),
       });
@@ -852,7 +916,9 @@ export function createStaticEngine(
         }
       }
       saveDb(db);
-      bumpStaticDemoUsage(db, user, callbacks);
+      if (!body.compileOnly) {
+        bumpStaticDemoUsage(db, user, callbacks);
+      }
       return result;
     },
 
@@ -940,7 +1006,7 @@ export function createStaticEngine(
           { name: 'Auxiliary Storage', role: `Estimated ${cx.space} space usage.` },
         ],
         workedExample: {
-          input: 'Use the Program Input (stdin) box in Output to test custom inputs.',
+          input: 'Use Custom Input (stdin) below the editor to test custom inputs.',
           trace: 'Code executes top-to-bottom from the entry point and prints results to stdout.',
           expectedOutput: 'Click Run to inspect live output.',
         },
@@ -1209,8 +1275,8 @@ export function createStaticEngine(
       if (code.trim() && (q.includes('error') || q.includes('bug') || q.includes('fix') || q.includes('debug'))) {
         const run = await browserExecuteCode(lang, code, '', false);
         reply = run.success
-          ? `I executed your ${LANGUAGE_DISPLAY_NAMES[lang]} code and it ran cleanly with exit code 0!\n\nOutput:\n\`\`\`\n${run.stdout || '(no output)'}\n\`\`\`\nIf it gives the wrong answer for a specific input, enter that input in the Output → Program Input (stdin) box and click Run with Input.`
-          : `I tested your ${LANGUAGE_DISPLAY_NAMES[lang]} code and hit a **${run.stage}** error:\n\n\`\`\`\n${run.stderr}\n\`\`\`\nCheck the line number above, verify variable names/types, and make sure any required input is typed into the Program Input (stdin) box.`;
+          ? `I executed your ${LANGUAGE_DISPLAY_NAMES[lang]} code and it ran cleanly with exit code 0!\n\nOutput:\n\`\`\`\n${run.stdout || '(no output)'}\n\`\`\`\nIf it gives the wrong answer for a specific input, enter that input in Custom Input (stdin) and run again.`
+          : `I tested your ${LANGUAGE_DISPLAY_NAMES[lang]} code and hit a **${run.stage}** error:\n\n\`\`\`\n${run.stderr}\n\`\`\`\nCheck the line number above, verify variable names/types, and make sure any required input is provided in Custom Input (stdin).`;
       } else if (code.trim() && (q.includes('complex') || q.includes('big o') || q.includes('time') || q.includes('optimi'))) {
         const cx = estimateComplexity(code);
         reply = `**Complexity Analysis (${LANGUAGE_DISPLAY_NAMES[lang]})**\n- Estimated Time: **${cx.time}**\n- Estimated Space: **${cx.space}**\n- Loop Nesting Depth: **${cx.maxDepth}**\n\n**Notes:**\n${cx.bottlenecks.map((b) => `- ${b}`).join('\n')}`;

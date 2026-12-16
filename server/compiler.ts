@@ -156,6 +156,25 @@ function runIsolatedProcess(
       }
     };
 
+    let peakMemoryKb: number | null = null;
+    const sampleMemory = () => {
+      if (!child.pid) return;
+      try {
+        const statusText = fs.readFileSync(`/proc/${child.pid}/status`, 'utf8');
+        const match = statusText.match(/Vm(?:HWM|RSS):\s+(\d+)\s+kB/);
+        if (match) {
+          const kb = Number(match[1]);
+          if (Number.isFinite(kb) && kb > 0) {
+            peakMemoryKb = peakMemoryKb === null ? kb : Math.max(peakMemoryKb, kb);
+          }
+        }
+      } catch {
+        // Process may not have /proc readable or already exited
+      }
+    };
+
+    const memTimer = options.limits?.applyRunLimits ? setInterval(sampleMemory, 35) : null;
+
     const timer = setTimeout(() => {
       timedOut = true;
       killProcessGroup();
@@ -186,6 +205,7 @@ function runIsolatedProcess(
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      if (memTimer) clearInterval(memTimer);
       const durationMs = Math.max(1, Math.round(Number(process.hrtime.bigint() - start) / 1e6));
       resolve({
         stdout,
@@ -194,12 +214,13 @@ function runIsolatedProcess(
         signal: null,
         timedOut,
         durationMs,
-        memoryKb: null,
+        memoryKb: peakMemoryKb,
       });
     });
 
     child.on('close', (code, signal) => {
       clearTimeout(timer);
+      if (memTimer) clearInterval(memTimer);
       const durationMs = Math.max(1, Math.round(Number(process.hrtime.bigint() - start) / 1e6));
       if (stdoutTruncated) stdout += '\n... [output truncated at 256 KB]';
       if (stderrTruncated) stderr += '\n... [stderr truncated at 256 KB]';
@@ -218,7 +239,7 @@ function runIsolatedProcess(
         signal,
         timedOut,
         durationMs,
-        memoryKb: null,
+        memoryKb: peakMemoryKb,
       });
     });
 
@@ -226,6 +247,7 @@ function runIsolatedProcess(
       child.stdin.write(options.stdin);
     }
     child.stdin.end();
+    if (options.limits?.applyRunLimits) sampleMemory();
   });
 }
 
@@ -327,9 +349,34 @@ interface WandboxResult {
   program_error?: string;
 }
 
+interface Judge0Result {
+  stdout?: string | null;
+  stderr?: string | null;
+  compile_output?: string | null;
+  message?: string | null;
+  time?: string | null;
+  memory?: number | null;
+  status?: { id: number; description?: string };
+}
+
+function prepareJavaCodeForMainFile(code: string): string {
+  if (/\bclass\s+Main\b/.test(code)) {
+    return code;
+  }
+  const entryClass = extractJavaClassName(code);
+  const stripped = code.replace(
+    /\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g,
+    '$1'
+  );
+  if (entryClass !== 'Main' && /\bstatic\s+void\s+main\s*\(/.test(code)) {
+    return `${stripped}\n\nclass Main {\n  public static void main(String[] args) throws Exception {\n    ${entryClass}.main(args);\n  }\n}\n`;
+  }
+  return stripped;
+}
+
 /**
- * Runs real OpenJDK compilation & execution via Wandbox's isolated sandbox
- * when OpenJDK is not locally installed in the container.
+ * Runs real OpenJDK compilation & execution via Judge0 CE (primary) and
+ * Wandbox (secondary fallback) when OpenJDK is not locally installed.
  */
 async function executeJavaViaSandbox(
   code: string,
@@ -337,13 +384,152 @@ async function executeJavaViaSandbox(
   compileOnly: boolean
 ): Promise<ExecutionResult> {
   const started = Date.now();
-  // Wandbox saves Java source as prog.java, so remove `public ` before top-level class declarations
-  const preparedCode = code.replace(/\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g, '$1');
-
   let lastError = 'Java sandbox compiler is temporarily unreachable.';
+
+  // 1. Primary: Judge0 CE (OpenJDK 17, async submit + short-poll avoids wait=true proxy timeouts)
+  const judge0Code = prepareJavaCodeForMainFile(code);
+  for (const languageId of [91, 62] as const) {
+    try {
+      const submitCtrl = new AbortController();
+      const submitTimer = setTimeout(() => submitCtrl.abort(), 10000);
+      let submitRes: Response;
+      try {
+        submitRes = await fetch('https://ce.judge0.com/submissions/?base64_encoded=true', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': 'CodeLoop-Compiler/1.0',
+          },
+          signal: submitCtrl.signal,
+          body: JSON.stringify({
+            source_code: Buffer.from(judge0Code, 'utf8').toString('base64'),
+            language_id: languageId,
+            stdin: compileOnly ? '' : Buffer.from(stdin, 'utf8').toString('base64'),
+          }),
+        });
+      } finally {
+        clearTimeout(submitTimer);
+      }
+
+      if (!submitRes.ok) {
+        lastError = `Java sandbox returned HTTP ${submitRes.status}`;
+        continue;
+      }
+
+      const subJson = (await submitRes.json()) as { token?: string };
+      if (!subJson.token) {
+        lastError = 'Java sandbox did not return a submission token.';
+        continue;
+      }
+
+      let data: Judge0Result | null = null;
+      const pollDeadline = Date.now() + 25000;
+      while (Date.now() < pollDeadline) {
+        await new Promise((r) => setTimeout(r, 400));
+        const pollCtrl = new AbortController();
+        const pollTimer = setTimeout(() => pollCtrl.abort(), 8000);
+        try {
+          const pollRes = await fetch(
+            `https://ce.judge0.com/submissions/${encodeURIComponent(subJson.token)}?base64_encoded=true`,
+            {
+              headers: { Accept: 'application/json', 'User-Agent': 'CodeLoop-Compiler/1.0' },
+              signal: pollCtrl.signal,
+            }
+          );
+          if (!pollRes.ok) continue;
+          const polled = (await pollRes.json()) as Judge0Result;
+          const sid = polled.status?.id ?? 0;
+          if (sid > 2) {
+            data = polled;
+            break;
+          }
+        } finally {
+          clearTimeout(pollTimer);
+        }
+      }
+
+      if (!data) {
+        lastError = 'Java sandbox polling timed out.';
+        continue;
+      }
+
+      const statusId = data.status?.id ?? 0;
+      const elapsed = Math.max(1, Date.now() - started);
+      const dec = (val?: string | null) => (val ? Buffer.from(val, 'base64').toString('utf8') : '');
+      const compileOut = dec(data.compile_output).trim();
+      const stdout = dec(data.stdout).slice(0, MAX_OUTPUT_BYTES);
+      const stderr = dec(data.stderr).trim().slice(0, MAX_OUTPUT_BYTES);
+      const sysMsg = (data.message || '').trim();
+      const runtimeLabel = languageId === 91 ? 'OpenJDK 17 (Sandbox Compiler)' : 'OpenJDK 13 (Sandbox Compiler)';
+
+      if (statusId === 6) {
+        return {
+          success: false,
+          stage: 'compile',
+          stdout: '',
+          stderr: compileOut || 'Java compilation failed.',
+          exitCode: 1,
+          timedOut: false,
+          executionTimeMs: 0,
+          compileTimeMs: elapsed,
+          memoryKb: null,
+          diagnostics: parseDiagnostics('java', compileOut),
+          runtimeVersion: runtimeLabel,
+        };
+      }
+
+      if (compileOnly) {
+        return {
+          success: true,
+          stage: 'compile',
+          stdout: 'Java compilation succeeded with zero errors.',
+          stderr: compileOut,
+          exitCode: 0,
+          timedOut: false,
+          executionTimeMs: 0,
+          compileTimeMs: elapsed,
+          memoryKb: null,
+          diagnostics: parseDiagnostics('java', compileOut),
+          runtimeVersion: runtimeLabel,
+        };
+      }
+
+      const timedOut = statusId === 5;
+      const combinedErr = [
+        stderr,
+        timedOut ? 'Execution terminated: Java sandbox time limit exceeded (possible infinite loop).' : '',
+        !stderr && !timedOut && statusId !== 3 ? sysMsg || data.status?.description || '' : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const execMs = data.time ? Math.max(1, Math.round(Number(data.time) * 1000)) : elapsed;
+      const memoryKb = typeof data.memory === 'number' && data.memory > 0 ? Math.round(data.memory) : null;
+
+      return {
+        success: statusId === 3,
+        stage: 'runtime',
+        stdout,
+        stderr: combinedErr || compileOut,
+        exitCode: statusId === 3 ? 0 : timedOut ? 124 : 1,
+        timedOut,
+        executionTimeMs: execMs,
+        compileTimeMs: 0,
+        memoryKb,
+        diagnostics: parseDiagnostics('java', combinedErr || compileOut),
+        runtimeVersion: runtimeLabel,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // 2. Fallback: Wandbox OpenJDK compilers
+  const preparedCode = code.replace(/\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g, '$1');
   for (const compiler of WANDBOX_JAVA_COMPILERS) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), 25000);
     try {
       const res = await fetch(WANDBOX_API_URL, {
         method: 'POST',
@@ -372,6 +558,11 @@ async function executeJavaViaSandbox(
       const programOut = (data.program_output || '').slice(0, MAX_OUTPUT_BYTES);
       const programErr = (data.program_error || '').trim().slice(0, MAX_OUTPUT_BYTES);
       const exitCode = data.status !== undefined && data.status !== null ? Number(data.status) : 0;
+
+      if (exitCode === 126 || /OCI runtime error|Resource temporarily unavailable/i.test(compilerErr)) {
+        lastError = compilerErr || 'Sandbox runtime temporarily busy';
+        continue;
+      }
 
       const hasCompileFailure =
         compilerErr.length > 0 &&
@@ -704,7 +895,10 @@ export async function executeCode(params: {
           limits: { applyRunLimits: true, applyAddressSpaceLimit: false },
         }
       );
-      const cleanRunStderr = runRes.stderr.replaceAll(sandboxDir + '/', '');
+      const rawRunStderr = runRes.stderr.replaceAll(sandboxDir + '/', '');
+      const cleanRunStderr = /ReferenceError:\s*prompt is not defined/.test(rawRunStderr)
+        ? `${rawRunStderr.trim()}\n\nNote: CodeLoop runs JavaScript on Node.js where browser prompt() is not built-in. Read from Custom Input (stdin) using require('readline'), process.stdin, or fs.readFileSync(0, 'utf8').`
+        : rawRunStderr;
       const isSyntaxErr = /SyntaxError:/.test(cleanRunStderr);
 
       return {

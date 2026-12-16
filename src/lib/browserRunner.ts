@@ -9,7 +9,7 @@ import { detectLanguageMismatch } from './languageDetect';
 
 const JS_TIMEOUT_MS = 4500;
 const PY_TIMEOUT_MS = 12000;
-const WANDBOX_TIMEOUT_MS = 15000;
+const WANDBOX_TIMEOUT_MS = 25000;
 
 function normalizeOutput(str: string): string {
   return str
@@ -112,7 +112,47 @@ async function runJavaScriptInWorker(
       var stdoutChunks = [];
       var stderrChunks = [];
       var stdinLines = stdin.length > 0 ? stdin.replace(/\\r\\n/g, '\\n').split('\\n') : [];
+      if (stdinLines.length > 1 && stdinLines[stdinLines.length - 1] === '') {
+        stdinLines.pop();
+      }
       var stdinCursor = 0;
+
+      function makeEmitter() {
+        var listeners = {};
+        return {
+          on: function(ev, fn) {
+            if (!listeners[ev]) listeners[ev] = [];
+            listeners[ev].push(fn);
+            return this;
+          },
+          addListener: function(ev, fn) { return this.on(ev, fn); },
+          once: function(ev, fn) {
+            var selfObj = this;
+            function wrap() {
+              selfObj.off(ev, wrap);
+              fn.apply(selfObj, arguments);
+            }
+            return this.on(ev, wrap);
+          },
+          off: function(ev, fn) {
+            if (!listeners[ev]) return this;
+            listeners[ev] = listeners[ev].filter(function(f) { return f !== fn; });
+            return this;
+          },
+          removeListener: function(ev, fn) { return this.off(ev, fn); },
+          emit: function(ev) {
+            var list = (listeners[ev] || []).slice();
+            var args = Array.prototype.slice.call(arguments, 1);
+            for (var i = 0; i < list.length; i++) {
+              list[i].apply(this, args);
+            }
+            return list.length > 0;
+          },
+          listenerCount: function(ev) {
+            return (listeners[ev] || []).length;
+          }
+        };
+      }
 
       function formatArg(a) {
         if (typeof a === 'string') return a;
@@ -157,11 +197,45 @@ async function runJavaScriptInWorker(
         }
       };
 
+      var stdinEmitter = makeEmitter();
+      stdinEmitter.fd = 0;
+      stdinEmitter.read = function() { return stdin; };
+      stdinEmitter.setEncoding = function() { return stdinEmitter; };
+      stdinEmitter.resume = function() { return stdinEmitter; };
+      stdinEmitter.pause = function() { return stdinEmitter; };
+
+      var createdInterfaces = [];
+      var mockReadlineModule = {
+        createInterface: function() {
+          var rl = makeEmitter();
+          rl.closed = false;
+          rl.close = function() {
+            if (rl.closed) return;
+            rl.closed = true;
+            rl.emit('close');
+          };
+          rl.question = function(_q, cb) {
+            var line = stdinCursor < stdinLines.length ? stdinLines[stdinCursor++] : '';
+            if (typeof cb === 'function') cb(line);
+          };
+          rl[Symbol.asyncIterator] = function() {
+            var idx = 0;
+            return {
+              next: function() {
+                if (idx < stdinLines.length) {
+                  return Promise.resolve({ value: stdinLines[idx++], done: false });
+                }
+                return Promise.resolve({ value: undefined, done: true });
+              }
+            };
+          };
+          createdInterfaces.push(rl);
+          return rl;
+        }
+      };
+
       var mockProcess = {
-        stdin: {
-          fd: 0,
-          read: function() { return stdin; }
-        },
+        stdin: stdinEmitter,
         stdout: {
           write: function(chunk) { stdoutChunks.push(String(chunk)); return true; }
         },
@@ -179,6 +253,7 @@ async function runJavaScriptInWorker(
 
       function mockRequire(mod) {
         if (mod === 'fs' || mod === 'node:fs') return mockFs;
+        if (mod === 'readline' || mod === 'node:readline') return mockReadlineModule;
         throw new Error('Module "' + mod + '" is not available in browser sandbox mode.');
       }
 
@@ -189,6 +264,8 @@ async function runJavaScriptInWorker(
         return '';
       }
 
+      self.readline = mockReadline;
+
       var t0 = performance.now();
       var fn;
       try {
@@ -196,7 +273,6 @@ async function runJavaScriptInWorker(
           'console',
           'require',
           'process',
-          'readline',
           'prompt',
           '"use strict";\\n' + code
         );
@@ -230,16 +306,75 @@ async function runJavaScriptInWorker(
 
       var runStart = performance.now();
       try {
-        fn(customConsole, mockRequire, mockProcess, mockReadline, mockReadline);
-        var runMs = Math.round(performance.now() - runStart);
-        self.postMessage({
-          success: true,
-          stage: 'runtime',
-          stdout: stdoutChunks.join(''),
-          stderr: stderrChunks.join(''),
-          exitCode: 0,
-          compileTimeMs: compileMs,
-          executionTimeMs: runMs
+        var ret = fn(customConsole, mockRequire, mockProcess, mockReadline);
+        var hasStdinListeners =
+          stdinEmitter.listenerCount('data') > 0 ||
+          stdinEmitter.listenerCount('end') > 0 ||
+          createdInterfaces.length > 0;
+
+        Promise.resolve(ret).then(function() {
+          if (hasStdinListeners) {
+            setTimeout(function() {
+              try {
+                if (stdin.length > 0) {
+                  stdinEmitter.emit('data', stdin);
+                }
+                stdinEmitter.emit('end');
+                for (var r = 0; r < createdInterfaces.length; r++) {
+                  var rl = createdInterfaces[r];
+                  for (var li = 0; li < stdinLines.length; li++) {
+                    rl.emit('line', stdinLines[li]);
+                  }
+                  rl.close();
+                }
+                var runMsAsync = Math.round(performance.now() - runStart);
+                self.postMessage({
+                  success: true,
+                  stage: 'runtime',
+                  stdout: stdoutChunks.join(''),
+                  stderr: stderrChunks.join(''),
+                  exitCode: 0,
+                  compileTimeMs: compileMs,
+                  executionTimeMs: runMsAsync
+                });
+              } catch (asyncErr) {
+                var runMsAsyncErr = Math.round(performance.now() - runStart);
+                stderrChunks.push((asyncErr && (asyncErr.stack || asyncErr.message)) || String(asyncErr));
+                self.postMessage({
+                  success: false,
+                  stage: 'runtime',
+                  stdout: stdoutChunks.join(''),
+                  stderr: stderrChunks.join('\\n').trim(),
+                  exitCode: 1,
+                  compileTimeMs: compileMs,
+                  executionTimeMs: runMsAsyncErr
+                });
+              }
+            }, 0);
+            return;
+          }
+          var runMs = Math.round(performance.now() - runStart);
+          self.postMessage({
+            success: true,
+            stage: 'runtime',
+            stdout: stdoutChunks.join(''),
+            stderr: stderrChunks.join(''),
+            exitCode: 0,
+            compileTimeMs: compileMs,
+            executionTimeMs: runMs
+          });
+        }, function(promiseErr) {
+          var runMsPromiseErr = Math.round(performance.now() - runStart);
+          stderrChunks.push((promiseErr && (promiseErr.stack || promiseErr.message)) || String(promiseErr));
+          self.postMessage({
+            success: false,
+            stage: 'runtime',
+            stdout: stdoutChunks.join(''),
+            stderr: stderrChunks.join('\\n').trim(),
+            exitCode: 1,
+            compileTimeMs: compileMs,
+            executionTimeMs: runMsPromiseErr
+          });
         });
       } catch (runErr) {
         var runMsErr = Math.round(performance.now() - runStart);
@@ -638,6 +773,163 @@ function quickStaticSyntaxCheck(language: 'c' | 'cpp' | 'java', code: string): C
   return diags;
 }
 
+function toBase64Utf8(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function fromBase64Utf8(b64?: string | null): string {
+  if (!b64) return '';
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function prepareJavaMainForJudge0(code: string): string {
+  if (/\bclass\s+Main\b/.test(code)) return code;
+  const pubMatch = code.match(/\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  const anyMatch = code.match(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  const entryClass = pubMatch?.[1] || anyMatch?.[1] || 'Main';
+  const stripped = code.replace(
+    /\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g,
+    '$1'
+  );
+  if (entryClass !== 'Main' && /\bstatic\s+void\s+main\s*\(/.test(code)) {
+    return `${stripped}\n\nclass Main {\n  public static void main(String[] args) throws Exception {\n    ${entryClass}.main(args);\n  }\n}\n`;
+  }
+  return stripped;
+}
+
+async function runViaJudge0Browser(
+  language: 'c' | 'cpp' | 'java',
+  code: string,
+  stdin: string,
+  compileOnly: boolean,
+  started: number
+): Promise<ExecutionResult> {
+  const langIdMap = { c: 50, cpp: 54, java: 91 } as const;
+  const labelMap = {
+    c: 'GCC C (Cloud Sandbox)',
+    cpp: 'G++ C++ (Cloud Sandbox)',
+    java: 'OpenJDK 17 (Cloud Sandbox)',
+  } as const;
+  const src = language === 'java' ? prepareJavaMainForJudge0(code) : code;
+  const submitCtrl = new AbortController();
+  const submitTimer = window.setTimeout(() => submitCtrl.abort(), 10000);
+  let submitRes: Response;
+  try {
+    submitRes = await fetch('https://ce.judge0.com/submissions/?base64_encoded=true', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      signal: submitCtrl.signal,
+      body: JSON.stringify({
+        source_code: toBase64Utf8(src),
+        language_id: langIdMap[language],
+        stdin: compileOnly ? '' : toBase64Utf8(stdin),
+      }),
+    });
+  } finally {
+    window.clearTimeout(submitTimer);
+  }
+  if (!submitRes.ok) throw new Error(`Cloud compiler returned HTTP ${submitRes.status}`);
+  const sub = (await submitRes.json()) as { token?: string };
+  if (!sub.token) throw new Error('Cloud compiler returned no submission token.');
+
+  interface Judge0BrowserPayload {
+    stdout?: string | null;
+    stderr?: string | null;
+    compile_output?: string | null;
+    message?: string | null;
+    time?: string | null;
+    memory?: number | null;
+    status?: { id: number; description?: string };
+  }
+
+  let data: Judge0BrowserPayload | null = null;
+
+  const deadline = Date.now() + WANDBOX_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 400));
+    const pollCtrl = new AbortController();
+    const pollTimer = window.setTimeout(() => pollCtrl.abort(), 8000);
+    try {
+      const pollRes = await fetch(
+        `https://ce.judge0.com/submissions/${encodeURIComponent(sub.token)}?base64_encoded=true`,
+        { headers: { Accept: 'application/json' }, signal: pollCtrl.signal }
+      );
+      if (!pollRes.ok) continue;
+      const polled = (await pollRes.json()) as Judge0BrowserPayload;
+      if ((polled.status?.id ?? 0) > 2) {
+        data = polled;
+        break;
+      }
+    } finally {
+      window.clearTimeout(pollTimer);
+    }
+  }
+  if (!data) throw new Error('Cloud compiler polling timed out.');
+
+  const statusId = data.status?.id ?? 0;
+  const elapsed = Math.round(performance.now() - started);
+  const compileOut = fromBase64Utf8(data.compile_output).trim();
+  const stdout = fromBase64Utf8(data.stdout);
+  const stderr = fromBase64Utf8(data.stderr).trim();
+  if (statusId === 6) {
+    return {
+      success: false,
+      stage: 'compile',
+      stdout: '',
+      stderr: compileOut || 'Compilation failed.',
+      exitCode: 1,
+      timedOut: false,
+      executionTimeMs: 0,
+      compileTimeMs: elapsed,
+      memoryKb: null,
+      diagnostics: parseCompilerDiagnostics(language, compileOut),
+      runtimeVersion: labelMap[language],
+    };
+  }
+  if (compileOnly) {
+    return {
+      success: true,
+      stage: 'compile',
+      stdout: `Compilation succeeded (${labelMap[language]}).`,
+      stderr: compileOut,
+      exitCode: 0,
+      timedOut: false,
+      executionTimeMs: 0,
+      compileTimeMs: elapsed,
+      memoryKb: null,
+      diagnostics: parseCompilerDiagnostics(language, compileOut),
+      runtimeVersion: labelMap[language],
+    };
+  }
+  const timedOut = statusId === 5;
+  const combinedErr = [
+    stderr,
+    timedOut ? 'Execution terminated: time limit exceeded.' : '',
+    !stderr && !timedOut && statusId !== 3 ? data.message || data.status?.description || '' : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return {
+    success: statusId === 3,
+    stage: 'runtime',
+    stdout,
+    stderr: combinedErr || compileOut,
+    exitCode: statusId === 3 ? 0 : timedOut ? 124 : 1,
+    timedOut,
+    executionTimeMs: data.time ? Math.max(1, Math.round(Number(data.time) * 1000)) : elapsed,
+    compileTimeMs: 0,
+    memoryKb: typeof data.memory === 'number' && data.memory > 0 ? Math.round(data.memory) : null,
+    diagnostics: parseCompilerDiagnostics(language, combinedErr || compileOut),
+    runtimeVersion: labelMap[language],
+  };
+}
+
 async function runCompiledLanguageViaWandbox(
   language: 'c' | 'cpp' | 'java',
   code: string,
@@ -645,6 +937,14 @@ async function runCompiledLanguageViaWandbox(
   compileOnly: boolean
 ): Promise<ExecutionResult> {
   const started = performance.now();
+  if (language === 'java') {
+    try {
+      return await runViaJudge0Browser('java', code, stdin, compileOnly, started);
+    } catch {
+      // Fall through to Wandbox below
+    }
+  }
+
   const compilerMap: Record<'c' | 'cpp' | 'java', { compiler: string; options: string; label: string }> = {
     c: { compiler: 'gcc-13.2.0-c', options: 'c17,warning', label: 'GCC C17 (Cloud Sandbox)' },
     cpp: { compiler: 'gcc-13.2.0', options: 'c++17,warning', label: 'G++ C++17 (Cloud Sandbox)' },
@@ -652,9 +952,10 @@ async function runCompiledLanguageViaWandbox(
   };
 
   const cfg = compilerMap[language];
-  // Wandbox compiles Java into prog.java, so remove `public ` before `class <Name>` to avoid filename mismatch
   const preparedCode =
-    language === 'java' ? code.replace(/\bpublic\s+(class\s+[A-Za-z_]\w*)/g, '$1') : code;
+    language === 'java'
+      ? code.replace(/\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g, '$1')
+      : code;
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), WANDBOX_TIMEOUT_MS);
@@ -662,7 +963,10 @@ async function runCompiledLanguageViaWandbox(
   try {
     const res = await fetch('https://wandbox.org/api/compile.json', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
       signal: controller.signal,
       body: JSON.stringify({
         compiler: cfg.compiler,
@@ -685,7 +989,10 @@ async function runCompiledLanguageViaWandbox(
     const programErr = (data.program_error || '').trim();
     const exitCode = data.status !== undefined && data.status !== null ? Number(data.status) : 0;
 
-    // Detect compile failure: non-zero exit with compiler_error and no program output
+    if (exitCode === 126 || /OCI runtime error|Resource temporarily unavailable/i.test(compilerErr)) {
+      return await runViaJudge0Browser(language, code, stdin, compileOnly, started);
+    }
+
     const hasCompileFailure =
       compilerErr.length > 0 &&
       (/\berror:/i.test(compilerErr) || (exitCode !== 0 && !programOut && !programErr));
@@ -741,6 +1048,13 @@ async function runCompiledLanguageViaWandbox(
     };
   } catch (err) {
     window.clearTimeout(timer);
+    if (language !== 'java') {
+      try {
+        return await runViaJudge0Browser(language, code, stdin, compileOnly, started);
+      } catch {
+        // Fall through to structured error
+      }
+    }
     const localDiags = quickStaticSyntaxCheck(language, code);
     const isAbort = err instanceof Error && err.name === 'AbortError';
     return {

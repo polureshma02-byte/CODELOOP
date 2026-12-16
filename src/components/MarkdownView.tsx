@@ -1,5 +1,6 @@
 import { Check, Code2, Copy } from 'lucide-react';
 import { useState } from 'react';
+import { copyToClipboard } from '../lib/clipboard';
 import type { SupportedLanguage } from '../types';
 
 interface MarkdownViewProps {
@@ -79,9 +80,11 @@ function CodeBlockCard({
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    const ok = await copyToClipboard(code);
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }
   };
 
   return (

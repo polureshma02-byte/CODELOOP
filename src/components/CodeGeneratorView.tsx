@@ -2,6 +2,7 @@ import Editor from '@monaco-editor/react';
 import { BookOpen, Check, Copy, Download, Loader2, Play, RefreshCw, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { downloadTextFile, getLanguageMeta, LANGUAGES } from '../lib/languages';
 import type { DifficultyLevel, SupportedLanguage } from '../types';
 
@@ -60,10 +61,14 @@ export function CodeGeneratorView({
 
   const handleCopy = async () => {
     if (!generated) return;
-    await navigator.clipboard.writeText(generated.code);
-    setCopied(true);
-    notify('success', 'Generated code copied.');
-    setTimeout(() => setCopied(false), 1600);
+    const ok = await copyToClipboard(generated.code);
+    if (ok) {
+      setCopied(true);
+      notify('success', 'Generated code copied.');
+      setTimeout(() => setCopied(false), 1600);
+    } else {
+      notify('info', 'Press Ctrl+C / Cmd+C to copy the generated code.');
+    }
   };
 
   const handleDownload = () => {

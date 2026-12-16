@@ -4,7 +4,25 @@ import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { db, DEMO_CODE_LIMIT, mapUserRow, recordLoginEvent, type DbUserRow } from './db.ts';
 
-const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveJwtSecret(): string {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 16) {
+    return process.env.JWT_SECRET.trim();
+  }
+  const existing = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'jwt_secret'")
+    .get() as { value: string } | undefined;
+  if (existing?.value && existing.value.length >= 32) {
+    return existing.value;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('jwt_secret', ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  ).run(generated);
+  return generated;
+}
+
+const JWT_SECRET = resolveJwtSecret();
 const JWT_EXPIRES_IN = '7d';
 
 export interface AuthenticatedRequest extends Request {

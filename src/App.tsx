@@ -17,7 +17,7 @@ import { SettingsView } from './components/SettingsView';
 import { TestGeneratorView } from './components/TestGeneratorView';
 import { ToastContainer, type ToastItem } from './components/Toast';
 import { UnifiedWorkspaceView } from './components/UnifiedWorkspaceView';
-import { api, setAuthToken, setDemoQuotaListeners } from './lib/api';
+import { api, setAuthErrorListener, setAuthToken, setDemoQuotaListeners } from './lib/api';
 import { getLanguageMeta } from './lib/languages';
 import type { EditorTab, NavSection, ProgramRecord, SupportedLanguage, UserProfile } from './types';
 
@@ -95,8 +95,16 @@ export default function App() {
         setDemoModalOpen(true);
       },
     });
-    return () => setDemoQuotaListeners({});
-  }, []);
+    setAuthErrorListener((msg) => {
+      setAuthToken(null);
+      setUser(null);
+      notify('error', msg || 'Your session expired. Please sign in again.');
+    });
+    return () => {
+      setDemoQuotaListeners({});
+      setAuthErrorListener(null);
+    };
+  }, [notify]);
 
   const handleAuthenticated = (
     token: string,

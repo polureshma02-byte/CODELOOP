@@ -28,10 +28,15 @@ let authToken: string | null = null;
 let adminToken: string | null = null;
 let onDemoLimitCallback: ((message: string) => void) | null = null;
 let onDemoUsageCallback: ((used: number) => void) | null = null;
+let onAuthExpiredCallback: ((message: string) => void) | null = null;
 
 type RuntimeMode = 'server' | 'static';
 let resolvedMode: RuntimeMode | null = API_BASE ? 'server' : null;
 let modeProbePromise: Promise<RuntimeMode> | null = null;
+
+export function setAuthErrorListener(listener: ((message: string) => void) | null) {
+  onAuthExpiredCallback = listener;
+}
 
 export function setDemoQuotaListeners(listeners: {
   onLimitReached?: (message: string) => void;
@@ -83,43 +88,63 @@ async function detectRuntimeMode(): Promise<RuntimeMode> {
       return 'static';
     }
 
-    const controller = new AbortController();
-    const timer =
-      typeof window !== 'undefined'
-        ? window.setTimeout(() => controller.abort(), 3500)
-        : undefined;
+    // Retry transient timeouts/5xx (e.g. cold-starting container) while switching
+    // immediately to static mode on 404 or HTML fallback (GitHub Pages / Netlify / Vercel).
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      const timer =
+        typeof window !== 'undefined'
+          ? window.setTimeout(() => controller.abort(), 6000)
+          : undefined;
 
-    try {
-      const res = await fetch('/api/health', {
-        method: 'GET',
-        cache: 'no-store',
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      });
-      if (timer !== undefined) window.clearTimeout(timer);
+      try {
+        const res = await fetch('/api/health', {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (timer !== undefined) window.clearTimeout(timer);
 
-      if (!res.ok) {
+        if (res.status === 404 || res.status === 405) {
+          resolvedMode = 'static';
+          return 'static';
+        }
+
+        if (res.status >= 500) {
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+            continue;
+          }
+          resolvedMode = 'static';
+          return 'static';
+        }
+
+        const text = await res.text();
+        if (!text || /^\s*</.test(text)) {
+          resolvedMode = 'static';
+          return 'static';
+        }
+        const parsed = JSON.parse(text) as { ok?: boolean };
+        if (parsed && parsed.ok === true) {
+          resolvedMode = 'server';
+          return 'server';
+        }
+        resolvedMode = 'static';
+        return 'static';
+      } catch {
+        if (timer !== undefined) window.clearTimeout(timer);
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+          continue;
+        }
         resolvedMode = 'static';
         return 'static';
       }
-
-      const text = await res.text();
-      if (!text || /^\s*</.test(text)) {
-        resolvedMode = 'static';
-        return 'static';
-      }
-      const parsed = JSON.parse(text) as { ok?: boolean };
-      if (parsed && parsed.ok === true) {
-        resolvedMode = 'server';
-        return 'server';
-      }
-      resolvedMode = 'static';
-      return 'static';
-    } catch {
-      if (timer !== undefined) window.clearTimeout(timer);
-      resolvedMode = 'static';
-      return 'static';
     }
+
+    resolvedMode = 'static';
+    return 'static';
   })();
 
   return modeProbePromise;
@@ -170,6 +195,9 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
       typeof data === 'object' && data !== null && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Request failed with status ${res.status}`;
+    if (res.status === 401 && authToken && !path.startsWith('/api/auth/login') && !path.startsWith('/api/auth/register')) {
+      onAuthExpiredCallback?.(errMsg);
+    }
     throw new Error(errMsg);
   }
 

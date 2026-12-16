@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { downloadTextFile, getLanguageMeta, LANGUAGES } from '../lib/languages';
 import type { EditorTab, ExecutionResult, NavSection, SupportedLanguage, UserProfile } from '../types';
 
@@ -144,10 +145,14 @@ export function CodeStudioView({
   };
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(activeTab.code);
-    setCopied(true);
-    notify('success', 'Source code copied to clipboard.');
-    setTimeout(() => setCopied(false), 1600);
+    const ok = await copyToClipboard(activeTab.code);
+    if (ok) {
+      setCopied(true);
+      notify('success', 'Source code copied to clipboard.');
+      setTimeout(() => setCopied(false), 1600);
+    } else {
+      notify('info', 'Select the code and press Ctrl+C / Cmd+C to copy.');
+    }
   };
 
   const handleDownload = () => {

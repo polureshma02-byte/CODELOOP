@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { detectLanguageMismatch, LANGUAGE_DISPLAY_NAMES } from '../lib/languageDetect';
 import { downloadTextFile, getLanguageMeta, LANGUAGES } from '../lib/languages';
 import type {
@@ -104,6 +105,8 @@ export function UnifiedWorkspaceView({
   const [panelMode, setPanelMode] = useState<PanelMode>('split');
   const [showStdin, setShowStdin] = useState(true);
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const stdinRef = useRef<HTMLTextAreaElement | null>(null);
+  const isExecutingRef = useRef(false);
 
   // Run / Compile / Save state
   const [running, setRunning] = useState(false);
@@ -235,15 +238,22 @@ export function UnifiedWorkspaceView({
   };
 
   const handleRun = async (compileOnly = false, overrideLanguage?: SupportedLanguage) => {
+    if (isExecutingRef.current) return;
     const currentCode = editorRef.current?.getValue() ?? activeTab.code;
+    const currentStdin = stdinRef.current?.value ?? activeTab.stdin;
     if (!currentCode.trim()) {
       notify('error', 'Write or paste code before running.');
       return;
     }
-    if (currentCode !== activeTab.code) {
-      onUpdateTab(activeTab.id, { code: currentCode, dirty: true });
+    if (currentCode !== activeTab.code || currentStdin !== activeTab.stdin) {
+      onUpdateTab(activeTab.id, {
+        code: currentCode,
+        stdin: currentStdin,
+        dirty: currentCode !== activeTab.code ? true : activeTab.dirty,
+      });
     }
     const targetLang = overrideLanguage ?? activeTab.language;
+    isExecutingRef.current = true;
     setRightTab('output');
     if (panelMode === 'editor-full') {
       setPanelMode('split');
@@ -256,7 +266,7 @@ export function UnifiedWorkspaceView({
       const res = await api.runCode({
         language: targetLang,
         code: currentCode,
-        stdin: activeTab.stdin,
+        stdin: currentStdin,
         compileOnly,
         programId: activeTab.programId,
       });
@@ -268,11 +278,33 @@ export function UnifiedWorkspaceView({
       } else if (res.success) {
         notify('success', compileOnly ? 'Compilation succeeded.' : `Executed in ${res.executionTimeMs}ms.`);
       } else {
-        notify('error', res.timedOut ? 'Execution timed out.' : 'Compilation or runtime error detected.');
+        notify(
+          'error',
+          res.timedOut
+            ? 'Execution timed out.'
+            : res.stage === 'compile'
+              ? 'Compilation error detected.'
+              : 'Runtime error detected.'
+        );
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Execution failed.');
+      const msg = err instanceof Error ? err.message : 'Execution failed.';
+      setExecResult({
+        success: false,
+        stage: 'runtime',
+        stdout: '',
+        stderr: msg,
+        exitCode: 1,
+        timedOut: false,
+        executionTimeMs: 0,
+        compileTimeMs: 0,
+        memoryKb: null,
+        diagnostics: [],
+        runtimeVersion: langMeta.runtimeLabel,
+      });
+      notify('error', msg);
     } finally {
+      isExecutingRef.current = false;
       setRunning(false);
       setCompiling(false);
     }
@@ -291,9 +323,11 @@ export function UnifiedWorkspaceView({
   };
 
   const getLiveCode = () => editorRef.current?.getValue() ?? activeTab.code;
+  const getLiveStdin = () => stdinRef.current?.value ?? activeTab.stdin;
 
   const handleSave = async () => {
     const liveCode = getLiveCode();
+    const liveStdin = getLiveStdin();
     setSaving(true);
     try {
       const status = execResult ? (execResult.success ? 'passed' : 'failed') : 'untested';
@@ -303,24 +337,24 @@ export function UnifiedWorkspaceView({
           title: activeTab.title,
           language: activeTab.language,
           code: liveCode,
-          stdin: activeTab.stdin,
+          stdin: liveStdin,
           lastCompileStatus: status,
           lastOutput: output,
           note: 'Saved from Workspace',
         });
-        onUpdateTab(activeTab.id, { programId: res.program.id, code: liveCode, dirty: false });
+        onUpdateTab(activeTab.id, { programId: res.program.id, code: liveCode, stdin: liveStdin, dirty: false });
         notify('success', `Saved new version of "${res.program.title}".`);
       } else {
         const res = await api.createProgram({
           title: activeTab.title || 'Untitled Program',
           language: activeTab.language,
           code: liveCode,
-          stdin: activeTab.stdin,
+          stdin: liveStdin,
           lastCompileStatus: status,
           lastOutput: output,
           note: 'Created in Workspace',
         });
-        onUpdateTab(activeTab.id, { programId: res.program.id, code: liveCode, dirty: false });
+        onUpdateTab(activeTab.id, { programId: res.program.id, code: liveCode, stdin: liveStdin, dirty: false });
         notify('success', `Saved "${res.program.title}" to Code History.`);
       }
     } catch (err) {
@@ -331,10 +365,14 @@ export function UnifiedWorkspaceView({
   };
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(getLiveCode());
-    setCopied(true);
-    notify('success', 'Code copied to clipboard.');
-    setTimeout(() => setCopied(false), 1500);
+    const ok = await copyToClipboard(getLiveCode());
+    if (ok) {
+      setCopied(true);
+      notify('success', 'Code copied to clipboard.');
+      setTimeout(() => setCopied(false), 1500);
+    } else {
+      notify('info', 'Select the code and press Ctrl+C / Cmd+C to copy.');
+    }
   };
 
   const handleDownload = () => {
@@ -344,6 +382,7 @@ export function UnifiedWorkspaceView({
 
   const handleDebug = async () => {
     const liveCode = getLiveCode();
+    const liveStdin = getLiveStdin();
     if (!liveCode.trim()) return notify('error', 'Add some code to debug.');
     setDebugLoading(true);
     setShowFixExplanation(false);
@@ -351,7 +390,7 @@ export function UnifiedWorkspaceView({
       const data = await api.debugCode({
         code: liveCode,
         language: activeTab.language,
-        stdin: activeTab.stdin,
+        stdin: liveStdin,
         programId: activeTab.programId,
       });
       setDebugResult(data);
@@ -691,7 +730,7 @@ export function UnifiedWorkspaceView({
         )}
 
         {/* Monaco Editor */}
-        <div className="flex-1 min-h-[340px]">
+        <div className="flex-1 min-h-[220px]">
           <Editor
             height="100%"
             language={langMeta.monacoId}
@@ -716,7 +755,7 @@ export function UnifiedWorkspaceView({
         </div>
 
         {/* Dedicated Custom Input (stdin) Box */}
-        <div className="border-t border-slate-200/80 dark:border-zinc-800/90 bg-slate-50/70 dark:bg-[#0D0E12]">
+        <div className="shrink-0 border-t border-slate-200/80 dark:border-zinc-800/90 bg-slate-50/70 dark:bg-[#0D0E12]">
           <div className="px-4 py-2 flex items-center justify-between gap-2">
             <button
               type="button"
@@ -731,19 +770,27 @@ export function UnifiedWorkspaceView({
               </span>
               {showStdin ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
             </button>
-            {activeTab.stdin.length > 0 && (
-              <button
-                type="button"
-                onClick={() => onUpdateTab(activeTab.id, { stdin: '' })}
-                className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-colors"
-              >
-                Clear
-              </button>
-            )}
+            <div className="flex items-center gap-3">
+              {activeTab.language === 'javascript' && (
+                <span className="hidden sm:inline text-[11px] text-slate-400 dark:text-zinc-500">
+                  Node.js: use readline, process.stdin, or fs.readFileSync(0)
+                </span>
+              )}
+              {activeTab.stdin.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateTab(activeTab.id, { stdin: '' })}
+                  className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
           </div>
           {showStdin && (
             <div className="px-4 pb-3">
               <textarea
+                ref={stdinRef}
                 rows={3}
                 value={activeTab.stdin}
                 onChange={(e) => onUpdateTab(activeTab.id, { stdin: e.target.value })}
@@ -868,7 +915,9 @@ export function UnifiedWorkspaceView({
                       ? 'Wrong Language'
                       : execResult.timedOut
                         ? 'Timed Out'
-                        : 'Failed'}
+                        : execResult.stage === 'compile'
+                          ? 'Compilation Error'
+                          : 'Runtime Error'}
                 </span>
                 <span>·</span>
                 <span>Exit {execResult.exitCode ?? '—'}</span>
@@ -876,6 +925,17 @@ export function UnifiedWorkspaceView({
                 <span>Compile {execResult.compileTimeMs}ms</span>
                 <span>·</span>
                 <span>Run {execResult.executionTimeMs}ms</span>
+                {execResult.memoryKb !== null && (
+                  <>
+                    <span>·</span>
+                    <span>
+                      Mem{' '}
+                      {execResult.memoryKb >= 1024
+                        ? `${(execResult.memoryKb / 1024).toFixed(1)} MB`
+                        : `${execResult.memoryKb} KB`}
+                    </span>
+                  </>
+                )}
               </div>
             )}
 
@@ -890,9 +950,16 @@ export function UnifiedWorkspaceView({
               ) : (
                 <>
                   {execResult.stdout && (
-                    <pre className="whitespace-pre-wrap break-words text-slate-900 dark:text-emerald-300">
-                      {execResult.stdout}
-                    </pre>
+                    <div className="space-y-1">
+                      {execResult.stderr && (
+                        <p className="font-sans text-xs text-emerald-700 dark:text-emerald-400 font-semibold">
+                          Program Output (stdout)
+                        </p>
+                      )}
+                      <pre className="whitespace-pre-wrap break-words text-slate-900 dark:text-emerald-300">
+                        {execResult.stdout}
+                      </pre>
+                    </div>
                   )}
 
                   {execResult.stage === 'mismatch' && execResult.stderr ? (
@@ -920,16 +987,31 @@ export function UnifiedWorkspaceView({
                       )}
                     </div>
                   ) : execResult.stderr ? (
-                    <div className="space-y-1">
-                      <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">Compiler / Runtime Error</p>
+                    <div className="space-y-2">
+                      <p className="font-sans text-xs text-rose-600 dark:text-rose-400 font-semibold">
+                        {execResult.stage === 'compile'
+                          ? 'Compilation Error'
+                          : execResult.timedOut
+                            ? 'Execution Timeout'
+                            : execResult.success
+                              ? 'Warnings / Standard Error (stderr)'
+                              : 'Runtime Error'}
+                      </p>
                       <pre className="whitespace-pre-wrap break-words text-xs text-rose-700 dark:text-rose-300 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/60">
                         {execResult.stderr}
                       </pre>
+                      {/EOFError|NoSuchElementException|end of file/i.test(execResult.stderr) && (
+                        <p className="font-sans text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg px-3 py-2">
+                          Tip: Your program tried to read input from stdin. Enter the required values in the <strong>Custom Input (stdin)</strong> box below the editor, then click <strong>Run</strong> again.
+                        </p>
+                      )}
                     </div>
                   ) : null}
 
                   {!execResult.stdout && !execResult.stderr && (
-                    <p className="text-xs text-slate-500 dark:text-zinc-400">Program exited with no output.</p>
+                    <p className="font-sans text-xs text-slate-500 dark:text-zinc-400">
+                      Program exited cleanly with no output. Make sure your code prints a result (e.g. <code className="font-mono">print(...)</code>, <code className="font-mono">printf(...)</code>, <code className="font-mono">cout</code>, <code className="font-mono">System.out.println</code>, or <code className="font-mono">console.log</code>) and provide any required values in Custom Input (stdin).
+                    </p>
                   )}
 
                   {execResult.diagnostics.length > 0 && (

@@ -788,16 +788,62 @@ function fromBase64Utf8(b64?: string | null): string {
   return new TextDecoder().decode(bytes);
 }
 
-function prepareJavaMainForJudge0(code: string): string {
-  if (/\bclass\s+Main\b/.test(code)) return code;
-  const pubMatch = code.match(/\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)/);
-  const anyMatch = code.match(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/);
-  const entryClass = pubMatch?.[1] || anyMatch?.[1] || 'Main';
-  const stripped = code.replace(
-    /\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g,
-    '$1'
+function stripJavaCommentsAndStringsBrowser(code: string): string {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '))
+    .replace(/\/\/[^\r\n]*/g, '')
+    .replace(/"(?:\\.|[^"\\\r\n])*"/g, '""')
+    .replace(/'(?:\\.|[^'\\\r\n])*'/g, "''");
+}
+
+function stripNonMainPublicClassBrowser(code: string): string {
+  return code.replace(
+    /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\bpublic\s+((?:final\s+|abstract\s+)?class\s+(?!Main\b)[A-Za-z_][A-Za-z0-9_]*)/g,
+    (match, decl?: string) => (decl ? decl : match)
   );
-  if (entryClass !== 'Main' && /\bstatic\s+void\s+main\s*\(/.test(code)) {
+}
+
+function prepareJavaMainForJudge0(code: string): string {
+  const scan = stripJavaCommentsAndStringsBrowser(code);
+  const stripped = stripNonMainPublicClassBrowser(code);
+  if (/\bclass\s+Main\b/.test(scan)) return stripped;
+
+  let entryClass = '';
+  const classMatches = [...scan.matchAll(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)];
+  const mainMatch = scan.match(/\bstatic\s+void\s+main\s*\(/);
+  if (classMatches.length > 0 && mainMatch && mainMatch.index !== undefined) {
+    for (const cm of classMatches) {
+      if ((cm.index ?? 0) < mainMatch.index) {
+        const openBraceIdx = scan.indexOf('{', cm.index ?? 0);
+        if (openBraceIdx !== -1 && openBraceIdx < mainMatch.index) {
+          let depth = 0;
+          let closedBeforeMain = false;
+          for (let i = openBraceIdx; i < mainMatch.index; i++) {
+            if (scan[i] === '{') depth++;
+            else if (scan[i] === '}') {
+              depth--;
+              if (depth === 0) {
+                closedBeforeMain = true;
+                break;
+              }
+            }
+          }
+          if (!closedBeforeMain && /^[A-Za-z_][A-Za-z0-9_]*$/.test(cm[1])) {
+            entryClass = cm[1];
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (!entryClass) {
+    const pubMatch = scan.match(/\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)/);
+    const anyMatch = scan.match(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/);
+    entryClass = pubMatch?.[1] || anyMatch?.[1] || 'Main';
+  }
+
+  if (entryClass !== 'Main' && /\bstatic\s+void\s+main\s*\(/.test(scan)) {
     return `${stripped}\n\nclass Main {\n  public static void main(String[] args) throws Exception {\n    ${entryClass}.main(args);\n  }\n}\n`;
   }
   return stripped;
@@ -952,10 +998,7 @@ async function runCompiledLanguageViaWandbox(
   };
 
   const cfg = compilerMap[language];
-  const preparedCode =
-    language === 'java'
-      ? code.replace(/\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g, '$1')
-      : code;
+  const preparedCode = language === 'java' ? prepareJavaMainForJudge0(code) : code;
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), WANDBOX_TIMEOUT_MS);

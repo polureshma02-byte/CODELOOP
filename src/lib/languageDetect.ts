@@ -26,10 +26,19 @@ export function detectLanguageMismatch(
 ): LanguageMismatchInfo | null {
   const trimmed = rawCode.trim();
   if (trimmed.length < 4) return null;
-  // Strip string literal contents so programs printing code-like text never trigger false mismatches
-  const code = trimmed
+  // Strip string literals and C/Java/JS comments so text/comments don't trigger false mismatches.
+  // Keep Python floor division (`a // b`) intact by only stripping `//` comments at line start or after `;`, `{`, `}`.
+  const rawStripped = trimmed
     .replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, '""')
-    .replace(/"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/g, '""');
+    .replace(/"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/g, '""')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[;{}])\s*\/\/[^\r\n]*/gm, '$1');
+
+  // Strip non-preprocessor `# ...` comments so Python comments never trigger C/Java/JS signals
+  const code = rawStripped.replace(
+    /#(?!include\b|define\b|pragma\b|ifdef\b|ifndef\b|endif\b|if\b|else\b|elif\b|undef\b)[^\r\n]*/g,
+    ''
+  );
 
   const scores: Record<SupportedLanguage, number> = {
     python: 0,
@@ -107,15 +116,15 @@ export function detectLanguageMismatch(
   if (/^\s*elif\s+.+:/m.test(code)) scores.python += 8;
   if (/^\s*from\s+[A-Za-z_][\w.]*\s+import\s+/m.test(code)) scores.python += 8;
   if (/if\s+__name__\s*==\s*['"]__main__['"]\s*:/.test(code)) scores.python += 9;
-  if (!hasCurlyBlock && /^\s*(?:for|while|if|with|class|try|except|finally)\b[^\n;{}]*:\s*(?:#.*)?$/m.test(code)) {
+  if (!hasCurlyBlock && /^\s*(?:for|while|if|with|class|try|except|finally)\b[^\n;{}]*:\s*$/m.test(code)) {
     scores.python += 6;
   }
   // Bare print(...) without dot prefix (rules out System.out.print) and without trailing semicolon
-  if (/(?:^|[^\w.])print\s*\([^\n;]+\)\s*(?:#.*)?$/m.test(code) && !/\bSystem\.out\.print/.test(code)) {
+  if (/(?:^|[^\w.])print\s*\([^\n;]+\)\s*$/m.test(code) && !/\bSystem\.out\.print/.test(code)) {
     scores.python += 6;
   }
   if (
-    /^\s*import\s+[A-Za-z_][\w.]*(?:\s+as\s+\w+)?\s*(?:#.*)?$/m.test(code) &&
+    /^\s*import\s+[A-Za-z_][\w.]*(?:\s+as\s+\w+)?\s*$/m.test(code) &&
     !/\bimport\s+java\./.test(code) &&
     !/^\s*import\s+.+\s+from\s+['"]/.test(code)
   ) {
@@ -125,7 +134,7 @@ export function detectLanguageMismatch(
   if (
     !hasCPreprocessor &&
     !hasCurlyBlock &&
-    /^\s*#(?!include\b|define\b|pragma\b|ifdef\b|ifndef\b|endif\b|if\b|else\b|elif\b|undef\b)/m.test(code)
+    /^\s*#(?!include\b|define\b|pragma\b|ifdef\b|ifndef\b|endif\b|if\b|else\b|elif\b|undef\b)/m.test(rawStripped)
   ) {
     scores.python += 3;
   }

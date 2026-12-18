@@ -324,16 +324,61 @@ function createSandboxDir(): string {
   return fullPath;
 }
 
+function stripJavaCommentsAndStrings(code: string): string {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '))
+    .replace(/\/\/[^\r\n]*/g, '')
+    .replace(/"(?:\\.|[^"\\\r\n])*"/g, '""')
+    .replace(/'(?:\\.|[^'\\\r\n])*'/g, "''");
+}
+
+function stripNonMainPublicClassModifier(code: string): string {
+  return code.replace(
+    /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\bpublic\s+((?:final\s+|abstract\s+)?class\s+(?!Main\b)[A-Za-z_][A-Za-z0-9_]*)/g,
+    (match, decl?: string) => (decl ? decl : match)
+  );
+}
+
 /**
  * Extracts a safe Java class name for compilation so user code declaring
- * `public class Solution` or any valid identifier compiles cleanly.
+ * `public class Solution`, helper classes before `class Solution`, or comments
+ * mentioning `class Main` compiles and executes cleanly.
  */
 function extractJavaClassName(code: string): string {
-  const pubMatch = code.match(/\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  const scan = stripJavaCommentsAndStrings(code);
+  const classMatches = [...scan.matchAll(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)];
+  const mainMatch = scan.match(/\bstatic\s+void\s+main\s*\(/);
+
+  if (classMatches.length > 0 && mainMatch && mainMatch.index !== undefined) {
+    for (const cm of classMatches) {
+      if ((cm.index ?? 0) < mainMatch.index) {
+        const openBraceIdx = scan.indexOf('{', cm.index ?? 0);
+        if (openBraceIdx !== -1 && openBraceIdx < mainMatch.index) {
+          let depth = 0;
+          let closedBeforeMain = false;
+          for (let i = openBraceIdx; i < mainMatch.index; i++) {
+            if (scan[i] === '{') depth++;
+            else if (scan[i] === '}') {
+              depth--;
+              if (depth === 0) {
+                closedBeforeMain = true;
+                break;
+              }
+            }
+          }
+          if (!closedBeforeMain && /^[A-Za-z_][A-Za-z0-9_]*$/.test(cm[1])) {
+            return cm[1];
+          }
+        }
+      }
+    }
+  }
+
+  const pubMatch = scan.match(/\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)/);
   if (pubMatch && /^[A-Za-z_][A-Za-z0-9_]*$/.test(pubMatch[1])) {
     return pubMatch[1];
   }
-  const anyClassMatch = code.match(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  const anyClassMatch = scan.match(/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/);
   if (anyClassMatch && /^[A-Za-z_][A-Za-z0-9_]*$/.test(anyClassMatch[1])) {
     return anyClassMatch[1];
   }
@@ -360,15 +405,13 @@ interface Judge0Result {
 }
 
 function prepareJavaCodeForMainFile(code: string): string {
-  if (/\bclass\s+Main\b/.test(code)) {
-    return code;
+  const scan = stripJavaCommentsAndStrings(code);
+  const stripped = stripNonMainPublicClassModifier(code);
+  if (/\bclass\s+Main\b/.test(scan)) {
+    return stripped;
   }
   const entryClass = extractJavaClassName(code);
-  const stripped = code.replace(
-    /\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g,
-    '$1'
-  );
-  if (entryClass !== 'Main' && /\bstatic\s+void\s+main\s*\(/.test(code)) {
+  if (entryClass !== 'Main' && /\bstatic\s+void\s+main\s*\(/.test(scan)) {
     return `${stripped}\n\nclass Main {\n  public static void main(String[] args) throws Exception {\n    ${entryClass}.main(args);\n  }\n}\n`;
   }
   return stripped;
@@ -526,7 +569,7 @@ async function executeJavaViaSandbox(
   }
 
   // 2. Fallback: Wandbox OpenJDK compilers
-  const preparedCode = code.replace(/\bpublic\s+((?:final\s+|abstract\s+)?class\s+[A-Za-z_][A-Za-z0-9_]*)/g, '$1');
+  const preparedCode = judge0Code;
   for (const compiler of WANDBOX_JAVA_COMPILERS) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 25000);

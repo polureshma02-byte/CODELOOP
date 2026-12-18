@@ -106,6 +106,8 @@ export function UnifiedWorkspaceView({
   const [showStdin, setShowStdin] = useState(true);
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const stdinRef = useRef<HTMLTextAreaElement | null>(null);
+  const rightSectionRef = useRef<HTMLElement | null>(null);
+  const handleRunRef = useRef<(compileOnly?: boolean) => void>(() => {});
   const isExecutingRef = useRef(false);
 
   // Run / Compile / Save state
@@ -221,6 +223,9 @@ export function UnifiedWorkspaceView({
       },
     });
     monaco.editor.setTheme(theme === 'dark' ? 'codeloop-dark' : 'codeloop-light');
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
+      handleRunRef.current(false);
+    });
   };
 
   const handleLanguageChange = (newLang: SupportedLanguage) => {
@@ -258,6 +263,11 @@ export function UnifiedWorkspaceView({
     if (panelMode === 'editor-full') {
       setPanelMode('split');
     }
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      window.setTimeout(() => {
+        rightSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 50);
+    }
     setExecResult(null);
     if (compileOnly) setCompiling(true);
     else setRunning(true);
@@ -271,6 +281,11 @@ export function UnifiedWorkspaceView({
         programId: activeTab.programId,
       });
       setExecResult(res);
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        window.setTimeout(() => {
+          rightSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }, 50);
+      }
       if (res.stage === 'mismatch') {
         notify('error', res.diagnostics[0]?.message || 'Selected language does not match your code.');
       } else if (res.stage === 'unavailable') {
@@ -308,6 +323,10 @@ export function UnifiedWorkspaceView({
       setRunning(false);
       setCompiling(false);
     }
+  };
+
+  handleRunRef.current = (compileOnly = false) => {
+    void handleRun(compileOnly);
   };
 
   const handleSwitchToDetectedLanguage = (targetLang: SupportedLanguage, shouldRun = false) => {
@@ -810,6 +829,7 @@ export function UnifiedWorkspaceView({
 
       {/* RIGHT PANE: OUTPUT / DEBUG / AI / FULL-SCREEN CHAT */}
       <section
+        ref={rightSectionRef}
         className={`${
           panelMode === 'editor-full'
             ? 'hidden'
